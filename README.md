@@ -1,4 +1,8 @@
-[![Watch on YouTube](https://img.youtube.com/vi/o1eWX62z-h0/maxresdefault.jpg)](https://youtu.be/o1eWX62z-h0)
+<p align="center">
+    <a href="https://youtu.be/o1eWX62z-h0">
+        <img src="https://markdown-videos-api.jorgenkh.no/youtube/o1eWX62z-h0?width=1920&height=1080" width="100%" alt="Watch on YouTube">
+    </a>
+</p>
 
 # 🍎 Apple Music to Subsonic / Navidrome Bridge
 基于 FastAPI 构建的高性能桥接服务。它能够将 Apple Music 的海量高解析度曲库无缝接入到支持 Subsonic / Navidrome 协议的第三方播放器（如 Feishin / ds one / 箭头音乐 等）中。
