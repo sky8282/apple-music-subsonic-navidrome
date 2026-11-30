@@ -1,8 +1,8 @@
-import sqlite3
 import time
 import json
-import random
 import uuid
+import random
+import sqlite3
 from typing import List, Dict, Any
 
 class Database:
@@ -35,6 +35,22 @@ class Database:
                     FOREIGN KEY(playlist_id) REFERENCES playlists(id) ON DELETE CASCADE
                 )
             """)
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS starred_items (
+                    item_id TEXT,
+                    item_type TEXT NOT NULL,
+                    username TEXT NOT NULL DEFAULT 'admin',
+                    PRIMARY KEY(item_id, username)
+                )
+            """)
+            self.conn.execute("""
+                CREATE TABLE IF NOT EXISTS user_ratings (
+                    item_id TEXT,
+                    rating INTEGER NOT NULL,
+                    username TEXT NOT NULL DEFAULT 'admin',
+                    PRIMARY KEY(item_id, username)
+                )
+            """)
 
     def _migrate_legacy_ids(self):
         try:
@@ -60,12 +76,39 @@ class Database:
         except Exception as e: 
             pass
             
-    def get_playlists(self) -> List[Dict]:
-        cursor = self.conn.execute("SELECT * FROM playlists ORDER BY updated DESC")
+        try:
+            cursor = self.conn.execute("PRAGMA table_info(starred_items)")
+            cols = [row["name"] for row in cursor.fetchall()]
+            if "username" not in cols:
+                with self.conn:
+                    self.conn.execute("ALTER TABLE starred_items RENAME TO starred_items_old")
+                    self.conn.execute("ALTER TABLE user_ratings RENAME TO user_ratings_old")
+                self._init_db()
+                with self.conn:
+                    self.conn.execute("INSERT INTO starred_items (item_id, item_type, username) SELECT item_id, item_type, 'admin' FROM starred_items_old")
+                    self.conn.execute("INSERT INTO user_ratings (item_id, rating, username) SELECT item_id, rating, 'admin' FROM user_ratings_old")
+                    self.conn.execute("DROP TABLE starred_items_old")
+                    self.conn.execute("DROP TABLE user_ratings_old")
+        except Exception as e:
+            pass
+
+        try:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE starred_items SET item_type = 'song' WHERE item_type != 'song' AND (item_id LIKE 'vido_%' OR item_id LIKE 'mv_%' OR item_id LIKE 'nmv_%')"
+                )
+        except Exception as e:
+            pass
+            
+    def get_playlists(self, username: str) -> List[Dict]:
+        cursor = self.conn.execute("SELECT * FROM playlists WHERE owner = ? ORDER BY updated DESC", (username,))
         return [dict(row) for row in cursor.fetchall()]
 
-    def get_playlist(self, playlist_id: str) -> Dict:
-        cursor = self.conn.execute("SELECT * FROM playlists WHERE id = ?", (playlist_id,))
+    def get_playlist(self, playlist_id: str, username: str = None) -> Dict:
+        if username:
+            cursor = self.conn.execute("SELECT * FROM playlists WHERE id = ? AND owner = ?", (playlist_id, username))
+        else:
+            cursor = self.conn.execute("SELECT * FROM playlists WHERE id = ?", (playlist_id,))
         row = cursor.fetchone()
         return dict(row) if row else None
 
@@ -135,5 +178,35 @@ class Database:
                     SET song_count = MAX(0, song_count - 1), duration = MAX(0, duration - ?), updated = ? 
                     WHERE id = ?
                 """, (duration_to_remove, int(time.time()), playlist_id))
+
+    def load_all_stars(self) -> Dict[str, Dict[str, str]]:
+        cursor = self.conn.execute("SELECT item_id, item_type, username FROM starred_items")
+        res = {}
+        for row in cursor.fetchall():
+            u = row["username"]
+            if u not in res: res[u] = {}
+            res[u][row["item_id"]] = row["item_type"]
+        return res
+
+    def add_star(self, item_id: str, item_type: str, username: str):
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO starred_items (item_id, item_type, username) VALUES (?, ?, ?)", (item_id, item_type, username))
+
+    def remove_star(self, item_id: str, username: str):
+        with self.conn:
+            self.conn.execute("DELETE FROM starred_items WHERE item_id = ? AND username = ?", (item_id, username))
+
+    def load_all_ratings(self) -> Dict[str, Dict[str, int]]:
+        cursor = self.conn.execute("SELECT item_id, rating, username FROM user_ratings")
+        res = {}
+        for row in cursor.fetchall():
+            u = row["username"]
+            if u not in res: res[u] = {}
+            res[u][row["item_id"]] = row["rating"]
+        return res
+
+    def set_rating(self, item_id: str, rating: int, username: str):
+        with self.conn:
+            self.conn.execute("INSERT OR REPLACE INTO user_ratings (item_id, rating, username) VALUES (?, ?, ?)", (item_id, rating, username))
 
 db = Database()
