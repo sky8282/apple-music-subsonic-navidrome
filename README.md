@@ -18,14 +18,14 @@
 1. Linux / macOS / Windows
 2. Python 3.8+ (用于运行核心桥接服务)
 3. Go 1.18+ (仅用于编译 Go 下载器核心，若已有对应架构的二进制文件则无需安装)
-4. 必须具备苹果解密环境，如：MP4box 等
+4. 必须具备苹果解密环境
 
 
 
 # 💻 📱 客户端推荐:
 💻 电脑端：
 ```text
-feishin 1.2.0 版本 （只适配这个版本的feishin）
+feishin
 ```
 📱 手机端：
 ```text
@@ -39,14 +39,13 @@ feishin 1.2.0 版本 （只适配这个版本的feishin）
 ├── main.py                   # 桥接服务启动入口
 ├── subsonic.py               # Subsonic 核心路由
 ├── navidrome.py              # Navidrome 协议路由
-├── apple_music_api.py        # 苹果 API 及爬虫核心
-├── database.py               # 播放列表 SQLite 数据库
+├── apple_music_api.py        # 苹果 API 等功能核心
+├── database.py               # 播放列表等 SQLite 数据库
 ├── fm.py                     # 获取 last.fm 的 session_key 
 ├── requirements.txt          # 项目依赖清单
 ├── user.txt                  # 用户鉴权账密配置，格式必须为: 账号:密码
-├── apple_token_cache.json    # 自动生成 Token 缓存文件
-├── temp_cache/               # 自动生成音频临时存放目录，5分钟后自动删除以保持服务器硬盘空间
-├── downloader                # 解压对应系统的 downloader-linux-x64.zip 或 downloader-mac-arm.zip
+├── data_cache.json           # 专辑数据缓存文件
+├── temp_cache/               # 音频临时存放目录，3分钟后自动删除以保持服务器硬盘空间
 └── config.yaml               # 必须填入你的  media-user-token 
 ```
 ### 1. 安装 Python 依赖：
@@ -58,15 +57,11 @@ user.txt 的文件，请按照 用户名:密码 的格式写入，用于拦截�
 ```text
 sky666:sky666
 ```
-### 3. 如果用解压后的 downloader ，必须给权限，downloader 必须和 config.yaml 在一起，路径建议放在项目根目录下：
-```text
-chmod +x ./downloader
-```
-### 4. 项目启动，默认端口 8880 ：
+### 3. 项目启动，默认端口 8880 ：
 ```text
 python3 main.py
 ```
-### 5. Last.fm 和 ListenBrainz 播放记录：
+### 4. Last.fm 和 ListenBrainz 播放记录：
 1. listenbrainz
 ```text
 https://listenbrainz.org/profile
@@ -88,15 +83,6 @@ last.fm 需要在config.ymal里填入 3 个 key
 ## 🧭 使用指南与注意事项
 ### 1. 目录读写权限：
 临时缓存 (./temp_cache)：程序会在运行目录下自动创建该文件夹用于存放下载的音频文件。请确保运行此脚本的用户具有对当前目录的读写权限，否则流媒体转发将报 500 错误。
-Token 缓存 (apple_token_cache.json)：请勿手动锁定或修改该文件的只读权限。程序需要随时对其进行重写覆写以保持系统持续运转。
-
-### 2. 风控与并发限制 (Anti-Ban Limits)：
-系统底层（subsonic.py）内置了严格的并发锁：DOWNLOAD_SEMAPHORE = asyncio.Semaphore(2)。
-含义：同时触发的底层解密下载任务最多只有 2 个。这是为了防止由于客户端预加载或瞬间高频并发，导致苹果服务器判定恶意请求而封锁服务器 IP。强烈建议不要轻易调大此数值。
-
-### 3. 虚拟模块与视频降级：
-苹果的部分专辑会附带 MV 或特供视频。由于 Subsonic 客户端主要针对音频设计，目前本桥接器对视频内容做了安全的降级占位处理。
-如果您在部分歌手详情页中看到一个名为 ★ Videos ★ 的专辑，这是正常的虚拟占位符设计，用于拦截非法的视频解析请求，防止客户端崩溃，并非 Bug。
 
 ## ⚠️ 免责声明
 ### 1. 本项目仅供学习、研究和代码技术交流使用。
@@ -106,7 +92,7 @@ Token 缓存 (apple_token_cache.json)：请勿手动锁定或修改该文件的�
 ```mermaid
 flowchart TD
     %% 核心节点定义
-    Client["💻 📱 第三方播放器如:<br>💻: Feishin 1.2.0版本<br>📱: ds one<br>📱: 箭头音乐"]
+    Client["💻 📱 第三方播放器如:<br>💻: Feishin <br>📱: ds one<br>📱: 箭头音乐"]
     Bridge["🖥️ FastAPI 桥接服务<br>"]
     
     %% 鉴权判定中心
@@ -123,7 +109,7 @@ flowchart TD
     Stream["🌊 流媒体处理中心<br>(进入 Semaphore 并发锁)"]
     Downloader["⚙️ Downloader<br>(二进制可执行文件)<br>或<br>(go run main.go)"]
     Temp["📁 写入 ./temp_cache 目录<br>(生成对应的 .m4a)"]
-    Clean["🗑️ 5分钟后自动销毁文件<br>保护服务器硬盘存储"]
+    Clean["🗑️ 3分钟后自动销毁文件<br>保护服务器硬盘存储"]
 
     %% --- 鉴权分支 ---
     Client -->|"(Subsonic / Navidrome)<br>请求"| Bridge
