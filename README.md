@@ -5,7 +5,7 @@
 </p>
 
 # 🍎 Apple Music to Subsonic / Navidrome Bridge
-基于 FastAPI 构建的高性能桥接服务。它能够将 Apple Music 的海量高解析度曲库无缝接入到支持 Subsonic / Navidrome 协议的第三方播放器（如 Feishin / ds one / 箭头音乐 等）中。
+基于 FastAPI 构建的桥接服务。将 Apple Music 的曲库接入到支持 Subsonic / Navidrome 协议的第三方播放器（如 Feishin / ds one / 箭头音乐 等）中。
 
 ✨ 功能特性
 1. 播放体验：模拟 Subsonic / Navidrome 接口协议，适配第三方音乐客户端。
@@ -14,9 +14,11 @@
 
 3. 元数据：采用 AMP-API + 网页脱壳爬虫 双引擎架构，抓取（US/CN区）歌手简介、封面及相关艺人。
 
-4. 歌词与播放列表：支持双语歌词（翻译为算法添加逐字时间轴），支持 SQLite 驱动的云端自建歌单双向同步。
+4. 歌词与播放列表：支持 TTML 与双语歌词（翻译为算法添加逐字时间轴， Atmos 歌词已做偏移）。
 
-5. Bearer Token 管理：自动检测并从苹果网页端获取有效 Bearer Token，过期/失效自动续期。
+5. 支持 SQLite 驱动的云端自建歌单双向同步。
+
+6. Bearer Token 管理：自动检测并从苹果网页端获取有效 Bearer Token，过期/失效自动续期。
 
 # 🛠️ 环境要求
 1. Linux / macOS / Windows
@@ -90,9 +92,9 @@ fm.py 里填入 api_key 和 api_secret
 last.fm 需要在config.ymal里填入 3 个 key
 ```
 
-## 🧭 使用指南与注意事项
+## 🧭 注意事项
 ### 1. 目录读写权限：
-临时缓存 (./temp_cache)：程序会在运行目录下自动创建该文件夹用于存放下载的音频文件。请确保运行此脚本的用户具有对当前目录的读写权限，否则流媒体转发将报 500 错误。
+临时缓存 (./temp_cache)：程序会在运行目录下自动创建该文件夹用于存放下载的音频文件。<br>请确保运行此脚本的用户具有对当前目录的读写权限，否则流媒体转发将报 500 错误。
 
 ## ⚠️ 免责声明
 ### 1. 本项目仅供学习、研究和代码技术交流使用。
