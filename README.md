@@ -45,7 +45,7 @@
 1. Linux / macOS / Windows
 2. Python 3.8+ (用于运行核心桥接服务)
 3. Go 1.18+ (仅用于编译 Go 下载器核心，若已有对应架构的二进制文件则无需安装)
-4. 必须具备苹果解密环境
+4. 必须具备苹果解密环境（ latest 版的 wrapper 与 wrapper 管理器）
 * 此桥接服务使用：
   * wrapper 为 latest 版本：https://github.com/SyngUp/wrapper
   * wrapper 管理器：https://github.com/sky8282/wrapper-manager-v1
