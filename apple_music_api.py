@@ -1,69 +1,745 @@
 import re
 import os
-import json
+import html
+import math
+import yaml
 import time
+import json
 import httpx
+import random
+import socket
+import asyncio
 import requests
+import wasmtime
+import threading
 import urllib.parse
-import xml.etree.ElementTree as ET
 
 from bs4 import BeautifulSoup
-from cachetools import LRUCache
+from difflib import SequenceMatcher
+import xml.etree.ElementTree as ET
+from cachetools import LRUCache, TTLCache
 from typing import Dict, List, Any, Optional
 
+try:
+    with open("config.yaml", "r", encoding="utf-8") as f:
+        _conf = yaml.safe_load(f) or {}
+        WRAPPER_HOST = _conf.get("wrapper", {}).get("host", "127.0.0.1")
+        WRAPPER_PORT = _conf.get("wrapper", {}).get("port", 7111)
+        _stream_conf = _conf.get("stream", {})
+        STREAM_QUALITY = str(_stream_conf.get("quality", "lossless") or "lossless").strip().lower()
+        FALLBACK_QUALITY = _stream_conf.get("fallback_quality", "lossless")
+        STOREFRONT_REGIONS = _stream_conf.get("regions", ["us", "cn", "hk", "jp"])
+        DEFAULT_STOREFRONT = str(_stream_conf.get("storefront") or _conf.get("storefront") or "cn").strip().lower()
+        MUSIC_U = _conf.get("MUSIC_U", "")
+        WORKER_NODES = _conf.get("WORKER_NODES", []) or []
+        SOCKS5_PROXY_ENABLED = bool(_conf.get("SOCKS5_PROXY_ENABLED", False))
+        SOCKS5_PROXY = str(_conf.get("SOCKS5_PROXY", "") or "").strip()
+        LYRICS_LANG = str(_conf.get("LYRICS_LANG", "") or "").strip().lower()
+except Exception:
+    WRAPPER_HOST = "127.0.0.1"
+    WRAPPER_PORT = 7111
+    STREAM_QUALITY = "lossless"
+    FALLBACK_QUALITY = "lossy-stereo"
+    STOREFRONT_REGIONS = ["us", "cn", "hk", "jp"]
+    DEFAULT_STOREFRONT = "cn"
+    MUSIC_U = ""
+    WORKER_NODES = []
+    SOCKS5_PROXY_ENABLED = False
+    SOCKS5_PROXY = ""
+    LYRICS_LANG = ""
+
+FIXED_KEY_URI = "skd://itunes.apple.com/P000000000/s1/e1"
+M3U_LOCK = threading.Lock()
+WASM_LOCK = threading.Lock()
+
+class NeteaseAPI:
+    NETEASE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/120.0.0.0 NeteaseMusicDesktop/3.0.0"
+    NETEASE_REFERER = "https://music.163.com/"
+    PLACEHOLDER_MUSIC_U = "YOUR_NETEASE_MUSIC_U"
+    SEARCH_URL = "https://music.163.com/api/cloudsearch/pc"
+    LYRIC_URL = "https://interface3.music.163.com/api/song/lyric"
+    ARTIST_DESC_URL = "https://music.163.com/api/artist/desc"
+    ARTIST_DETAIL_URL = "https://music.163.com/api/v1/artist/{artist_id}"
+    ALBUM_DETAIL_URL = "https://music.163.com/api/v1/album/{album_id}"
+
+    def __init__(self, music_u: str = ""):
+        trimmed = str(music_u or "").strip()
+        if not trimmed or trimmed == self.PLACEHOLDER_MUSIC_U:
+            self.cookie_header = "os=pc; appver=8.9.75;"
+        elif "MUSIC_U=" in trimmed:
+            if "os=" in trimmed:
+                self.cookie_header = trimmed
+            else:
+                self.cookie_header = f"{trimmed.rstrip(';')}; os=pc; appver=8.9.75;"
+        elif "os=" in trimmed:
+            self.cookie_header = f"MUSIC_U={trimmed}"
+        else:
+            self.cookie_header = f"MUSIC_U={trimmed.rstrip(';')}; os=pc; appver=8.9.75;"
+        self.lyric_cache = LRUCache(maxsize=1000)
+        self.artist_desc_cache = LRUCache(maxsize=500)
+        self.album_desc_cache = LRUCache(maxsize=500)
+
+    def _build_headers(self) -> dict:
+        return {
+            "User-Agent": self.NETEASE_UA,
+            "Referer": self.NETEASE_REFERER,
+            "Cookie": self.cookie_header
+        }
+
+    def _clean_text(self, text: str) -> str:
+        stripped = re.sub(r'\(.*?\)|\[.*?\]', '', text or "")
+        return " ".join(stripped.split()).lower()
+
+    def _clean_lyric(self, text: str) -> str:
+        if not text:
+            return ""
+        step1 = re.sub(r'\[by:.*?\]\r?\n?', '', text)
+        step2 = re.sub(r'(?i)\[\d{2,}:\d{2}[\.:]\d{2,3}\].*?(?:www\.|\.net|\.com).*?\r?\n?', '', step1)
+        step3 = re.sub(r'(?i)\[\d{2,}:\d{2}[\.:]\d{2,3}\].*?(?:翻译:|QQ:|微信:).*?\r?\n?', '', step2)
+        step4 = re.sub(r'\[(\d{2,}:\d{2})[\.:](\d{2})\d+\]', r'[\1.\2]', step3)
+        return step4.strip()
+
+    def _parse_lrc_map(self, text: str) -> dict:
+        parsed = {}
+        pattern = re.compile(r'^\[(\d{2,}):(\d{2})(?:[\.:](\d{1,3}))?\](.*)')
+        for line in text.splitlines():
+            line = line.rstrip('\r')
+            m = pattern.match(line)
+            if m:
+                m_str, s_str, ms_raw, val = m.groups()
+                ms_padded = (ms_raw or "00").ljust(3, '0')
+                ms_3 = ms_padded[:3]
+                ms_2 = ms_padded[:2]
+                time_ms = int(m_str) * 60000 + int(s_str) * 1000 + int(ms_3)
+                tag = f"[{m_str}:{s_str}.{ms_2}]"
+                parsed[time_ms] = (tag, val.strip())
+        return parsed
+
+    def _merge_lrc_and_tlyric(self, raw_lrc: str, raw_tlyric: str) -> str:
+        lrc_text = self._clean_lyric(raw_lrc)
+        tlyric_text = self._clean_lyric(raw_tlyric)
+        if not lrc_text:
+            return ""
+        if not tlyric_text:
+            return lrc_text
+        orig = self._parse_lrc_map(lrc_text)
+        if not orig:
+            return lrc_text
+        trans = self._parse_lrc_map(tlyric_text)
+        all_times = sorted(set(orig.keys()) | set(trans.keys()))
+        merged = []
+        for t in all_times:
+            o_tag, o_val = orig.get(t, ("", ""))
+            t_tag, t_val = trans.get(t, ("", ""))
+            tag = o_tag if o_tag else t_tag
+            if o_val:
+                merged.append(f"{tag}{o_val}")
+            if t_val:
+                merged.append(f"{tag}{t_val}")
+        return "\n".join(merged)
+
+    async def _search_songs(self, client: httpx.AsyncClient, keyword: str, limit: int = 20) -> list:
+        form = {
+            "s": keyword,
+            "type": "1",
+            "limit": str(limit),
+            "offset": "0"
+        }
+        try:
+            resp = await client.post(self.SEARCH_URL, headers=self._build_headers(), data=form)
+            if resp.status_code == 200:
+                return resp.json().get("result", {}).get("songs", []) or []
+        except Exception:
+            pass
+        return []
+
+    async def _fetch_raw_lyric(self, client: httpx.AsyncClient, song_id: str) -> Optional[dict]:
+        form = {
+            "id": str(song_id),
+            "cp": "false",
+            "tv": "0",
+            "lv": "0",
+            "rv": "0",
+            "kv": "0",
+            "yv": "0",
+            "ytv": "0",
+            "yrv": "0"
+        }
+        try:
+            resp = await client.post(self.LYRIC_URL, headers=self._build_headers(), data=form)
+            if resp.status_code == 200:
+                data = resp.json()
+                if data.get("code") == 200:
+                    return data
+        except Exception:
+            pass
+        return None
+
+    async def search_and_get_lyrics(self, title: str, artist: str = "") -> str:
+        title = re.sub(r'\([TQ]\)\s*', '', str(title or "")).strip()
+        artist = re.sub(r'\([TQ]\)\s*', '', str(artist or "")).strip()
+        if not title:
+            return ""
+
+        cache_key = f"{title.lower()}||{artist.lower()}"
+        if cache_key in self.lyric_cache:
+            cached = self.lyric_cache[cache_key]
+            print(f"[Lyrics DEBUG] 来源: Netease (缓存命中) | title='{title}', artist='{artist}', len={len(cached)}")
+            return cached
+
+        target_title = self._clean_text(title)
+        target_artist = self._clean_text(artist)
+        search_query = f"{title} {artist}".strip()
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            candidates = await self._search_songs(client, search_query, 20)
+            if not candidates:
+                print(f"[Lyrics DEBUG] Netease 搜索无结果: query='{search_query}'")
+                return ""
+
+            target_artist_words = target_artist.split()
+            filtered = []
+            for s in candidates:
+                artist_names = " ".join(
+                    str(ar.get("name", "")) for ar in (s.get("ar") or [])
+                ).lower()
+                if target_artist_words and any(w in artist_names for w in target_artist_words):
+                    filtered.append(s)
+
+            if not filtered:
+                filtered = candidates
+
+            best_song = None
+            best_score = 0.0
+            for s in filtered:
+                s_name = self._clean_text(s.get("name", ""))
+                score = SequenceMatcher(None, target_title, s_name).ratio()
+                if target_title == s_name:
+                    score += 0.5
+                elif target_title in s_name or s_name in target_title:
+                    score += 0.2
+                if score > best_score:
+                    best_score = score
+                    best_song = s
+
+            if not best_song or best_score < 0.55:
+                print(f"[Lyrics DEBUG] Netease 匹配度过低 ({best_score:.2f}): title='{title}', artist='{artist}'")
+                return ""
+
+            best_id = str(best_song.get("id", ""))
+            if not best_id:
+                return ""
+            best_clean_name = self._clean_text(best_song.get("name", ""))
+
+            lyric_data = await self._fetch_raw_lyric(client, best_id)
+            if not lyric_data:
+                print(f"[Lyrics DEBUG] Netease 拉取歌词接口失败: netease_id={best_id}")
+                return ""
+
+            has_tlyric = bool((lyric_data.get("tlyric") or {}).get("lyric", "").strip())
+            if not has_tlyric:
+                for s in candidates[:5]:
+                    s_id = str(s.get("id", ""))
+                    if not s_id or s_id == best_id:
+                        continue
+                    if self._clean_text(s.get("name", "")) == best_clean_name:
+                        temp = await self._fetch_raw_lyric(client, s_id)
+                        if temp and (temp.get("tlyric") or {}).get("lyric", "").strip():
+                            lyric_data = temp
+                            break
+
+            lrc_text = (lyric_data.get("lrc") or {}).get("lyric", "") or ""
+            tlyric_text = (lyric_data.get("tlyric") or {}).get("lyric", "") or ""
+            final_lrc = self._merge_lrc_and_tlyric(lrc_text, tlyric_text)
+            if final_lrc:
+                self.lyric_cache[cache_key] = final_lrc
+                print(f"[Lyrics DEBUG] 来源: Netease | netease_id={best_id}, title='{title}', artist='{artist}', len={len(final_lrc)}")
+            else:
+                print(f"[Lyrics DEBUG] Netease 返回空歌词: netease_id={best_id}, title='{title}', artist='{artist}'")
+            return final_lrc
+
+    async def get_comments(self, title: str, artist: str = "", start: int = 0) -> dict:
+        empty_response = {
+            "code": 200,
+            "msg": "获取成功",
+            "body": []
+        }
+
+        song_name = str(title or "").strip()
+        singer_name = str(artist or "").strip()
+        if not song_name:
+            return empty_response
+
+        primary_singer = ""
+        if singer_name:
+            primary_singer = re.split(r'[/,&]', singer_name)[0].strip()
+
+        search_queries = []
+        if singer_name:
+            search_queries.append(f"{song_name} {singer_name}")
+        if primary_singer and primary_singer != singer_name:
+            search_queries.append(f"{song_name} {primary_singer}")
+        search_queries.append(song_name)
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            song_id = ""
+            for query in search_queries:
+                results = await self._search_songs(client, query, 1)
+                if results:
+                    raw_id = results[0].get("id")
+                    if raw_id is not None and not isinstance(raw_id, bool):
+                        sid = str(raw_id)
+                        if sid:
+                            song_id = sid
+                            break
+
+            if not song_id:
+                return empty_response
+
+            target_total = 100
+            per_page = 20
+            formatted_body = []
+            seen_ids = set()
+            last_time = 0
+            headers = self._build_headers()
+
+            current_offset = start
+            while current_offset < start + target_total:
+                url = f"https://music.163.com/api/v1/resource/comments/R_SO_4_{song_id}?limit={per_page}&offset={current_offset}"
+                if last_time > 0:
+                    url += f"&before={last_time}"
+
+                try:
+                    resp = await client.get(url, headers=headers)
+                    result = resp.json()
+                except Exception:
+                    break
+
+                if result.get("code") != 200:
+                    break
+
+                if current_offset == start:
+                    hot_comments = result.get("hotComments") or []
+                    for c in hot_comments:
+                        raw_cid = c.get("commentId")
+                        cid = str(raw_cid) if raw_cid is not None and not isinstance(raw_cid, bool) else ""
+                        if cid and cid not in seen_ids:
+                            seen_ids.add(cid)
+                            user = c.get("user") or {}
+                            formatted_body.append({
+                                "nick": user.get("nickname") or "匿名",
+                                "avatarurl": user.get("avatarUrl") or "",
+                                "content": f"🔥 [热评] {c.get('content') or ''}",
+                                "praiseNum": int(c.get("likedCount") or 0),
+                                "createTime": int(c.get("time") or 0) // 1000,
+                                "commentId": cid
+                            })
+
+                comments = result.get("comments") or []
+                norm_count = len(comments)
+                added_this_round = 0
+
+                for c in comments:
+                    raw_cid = c.get("commentId")
+                    cid = str(raw_cid) if raw_cid is not None and not isinstance(raw_cid, bool) else ""
+                    if cid and cid not in seen_ids:
+                        seen_ids.add(cid)
+                        added_this_round += 1
+                        user = c.get("user") or {}
+                        formatted_body.append({
+                            "nick": user.get("nickname") or "匿名",
+                            "avatarurl": user.get("avatarUrl") or "",
+                            "content": c.get("content") or "",
+                            "praiseNum": int(c.get("likedCount") or 0),
+                            "createTime": int(c.get("time") or 0) // 1000,
+                            "commentId": cid
+                        })
+
+                if comments:
+                    last_time = int(comments[-1].get("time") or 0)
+
+                if (added_this_round == 0 and norm_count > 0) or not comments:
+                    break
+
+                current_offset += per_page
+                if current_offset < start + target_total:
+                    await asyncio.sleep(0.3)
+
+            return {
+                "code": 200,
+                "msg": "获取成功",
+                "body": formatted_body
+            }
+
+    async def _search_by_type(self, client: httpx.AsyncClient, keyword: str, search_type: str, limit: int = 15) -> dict:
+        form = {
+            "s": keyword,
+            "type": str(search_type),
+            "limit": str(limit),
+            "offset": "0"
+        }
+        try:
+            resp = await client.post(self.SEARCH_URL, headers=self._build_headers(), data=form)
+            if resp.status_code == 200:
+                return resp.json().get("result", {}) or {}
+        except Exception:
+            pass
+        return {}
+
+    async def search_and_get_artist_desc(self, artist_name: str) -> str:
+        artist_name = re.sub(r'\([TQ]\)\s*', '', str(artist_name or "")).strip()
+        if not artist_name:
+            return ""
+
+        cache_key = artist_name.lower()
+        if cache_key in self.artist_desc_cache:
+            return self.artist_desc_cache[cache_key]
+
+        target_name = self._clean_text(artist_name)
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await self._search_by_type(client, artist_name, "100", 15)
+            candidates = res.get("artists", []) or []
+            if not candidates:
+                return ""
+
+            best_artist = None
+            best_score = 0.0
+            for ar in candidates:
+                names = [str(ar.get("name") or "")]
+                if ar.get("trans"):
+                    names.append(str(ar.get("trans")))
+                for alias in (ar.get("alias") or []) + (ar.get("transNames") or []):
+                    if alias:
+                        names.append(str(alias))
+                cand_score = 0.0
+                for n in names:
+                    cn = self._clean_text(n)
+                    if not cn:
+                        continue
+                    score = SequenceMatcher(None, target_name, cn).ratio()
+                    if target_name == cn:
+                        score += 0.5
+                    elif target_name in cn or cn in target_name:
+                        score += 0.2
+                    if score > cand_score:
+                        cand_score = score
+                if cand_score > best_score:
+                    best_score = cand_score
+                    best_artist = ar
+
+            if not best_artist or best_score < 0.6:
+                return ""
+
+            best_id = str(best_artist.get("id", ""))
+            if not best_id:
+                return ""
+
+            final_desc = ""
+            try:
+                resp = await client.post(self.ARTIST_DESC_URL, headers=self._build_headers(), data={"id": best_id})
+                if resp.status_code == 200:
+                    desc_data = resp.json()
+                    parts = []
+                    brief = str(desc_data.get("briefDesc") or "").strip()
+                    if brief:
+                        parts.append(brief)
+                    for sec in (desc_data.get("introduction") or []):
+                        ti = str(sec.get("ti") or "").strip()
+                        txt = str(sec.get("txt") or "").strip()
+                        if ti and txt:
+                            parts.append(f"{ti}\n{txt}")
+                        elif txt:
+                            parts.append(txt)
+                    final_desc = "\n\n".join(parts).strip()
+            except Exception:
+                pass
+
+            if not final_desc:
+                try:
+                    resp = await client.get(self.ARTIST_DETAIL_URL.format(artist_id=best_id), headers=self._build_headers())
+                    if resp.status_code == 200:
+                        final_desc = str((resp.json().get("artist") or {}).get("briefDesc") or "").strip()
+                except Exception:
+                    pass
+
+            if final_desc:
+                self.artist_desc_cache[cache_key] = final_desc
+            return final_desc
+
+    async def search_and_get_album_desc(self, album_name: str, artist_name: str = "") -> str:
+        album_name = re.sub(r'\([TQ]\)\s*', '', str(album_name or "")).strip()
+        artist_name = re.sub(r'\([TQ]\)\s*', '', str(artist_name or "")).strip()
+        if not album_name:
+            return ""
+
+        cache_key = f"{album_name.lower()}||{artist_name.lower()}"
+        if cache_key in self.album_desc_cache:
+            return self.album_desc_cache[cache_key]
+
+        target_album = self._clean_text(album_name)
+        target_artist = self._clean_text(artist_name)
+        query = f"{album_name} {artist_name}".strip()
+
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            res = await self._search_by_type(client, query, "10", 15)
+            candidates = res.get("albums", []) or []
+            if not candidates and artist_name:
+                res = await self._search_by_type(client, album_name, "10", 15)
+                candidates = res.get("albums", []) or []
+            if not candidates:
+                return ""
+
+            target_artist_words = target_artist.split()
+            filtered = []
+            for al in candidates:
+                ar_names = [str((al.get("artist") or {}).get("name") or "")]
+                for ar in (al.get("artists") or []):
+                    ar_names.append(str(ar.get("name") or ""))
+                joined_ar = " ".join(ar_names).lower()
+                if target_artist_words and any(w in joined_ar for w in target_artist_words):
+                    filtered.append(al)
+
+            if not filtered:
+                filtered = candidates
+
+            best_album = None
+            best_score = 0.0
+            for al in filtered:
+                al_name = self._clean_text(al.get("name", ""))
+                score = SequenceMatcher(None, target_album, al_name).ratio()
+                if target_album == al_name:
+                    score += 0.5
+                elif target_album in al_name or al_name in target_album:
+                    score += 0.2
+                if score > best_score:
+                    best_score = score
+                    best_album = al
+
+            if not best_album or best_score < 0.55:
+                return ""
+
+            best_id = str(best_album.get("id", ""))
+            if not best_id:
+                return ""
+
+            final_desc = ""
+            try:
+                resp = await client.get(self.ALBUM_DETAIL_URL.format(album_id=best_id), headers=self._build_headers())
+                if resp.status_code == 200:
+                    final_desc = str((resp.json().get("album") or {}).get("description") or "").strip()
+            except Exception:
+                pass
+
+            if final_desc:
+                self.album_desc_cache[cache_key] = final_desc
+            return final_desc
+
 class AppleMusicAPI:
-    def __init__(self, storefront: str = "cn"):
+    def __init__(self, storefront: str = DEFAULT_STOREFRONT):
         self.storefront = storefront
         self.base_url = "https://api.music.apple.com/v1"
-        self.token_cache_file = "apple_token_cache.json"
+        self.config_file = "config.yaml"
         self.token = ""
         self.token_expires = 0
-        self.lyric_cache = LRUCache(maxsize=100)
+        self.active_workers = [
+            str(w).strip() for w in WORKER_NODES
+            if str(w).strip() and "your-worker-" not in str(w)
+        ]
+        self.current_worker_idx = 0
+        self.socks5_proxy_enabled = SOCKS5_PROXY_ENABLED
+        self.socks5_proxy = SOCKS5_PROXY
+        self.lyrics_lang = self._normalize_lyric_lang(LYRICS_LANG)
+        self.netease = NeteaseAPI(MUSIC_U)
+        
+        self.lyric_cache = LRUCache(maxsize=1000)
+        self.similar_albums_cache = TTLCache(maxsize=256, ttl=1800)
+        self.similar_artists_cache = TTLCache(maxsize=500, ttl=1800)
+        self.artist_albums_cache = TTLCache(maxsize=500, ttl=1800)
+        self.artist_top_songs_cache = TTLCache(maxsize=256, ttl=1800)
+        self.artist_videos_cache = TTLCache(maxsize=256, ttl=1800)
+        self.music_video_cache = LRUCache(maxsize=1000)
+        self.album_desc_cache = TTLCache(maxsize=500, ttl=3600)
+        self.artist_desc_cache = TTLCache(maxsize=500, ttl=3600)
+        self.genre_content_cache = TTLCache(maxsize=128, ttl=1800)
+        self.genre_songs_cache = TTLCache(maxsize=128, ttl=1800)
+        self.artist_name_id_cache = LRUCache(maxsize=2000)
+        self._genres_mem: Optional[List[dict]] = None
+        self._genre_name_to_id: Dict[str, str] = {}
+        self._genre_id_to_meta: Dict[str, dict] = {}
+        self._genre_md5_to_name: Dict[str, str] = {}
+        
+        self.data_cache_file = "data_cache.json"
+        self.data_cache_lock = asyncio.Lock()
+        self._file_cache_mem: Optional[Dict[str, Any]] = None
+        self._inflight: Dict[str, asyncio.Task] = {}
+        self._http_client: Optional[httpx.AsyncClient] = None
+        
         self._ensure_valid_token()
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=15.0,
+                follow_redirects=True,
+                limits=httpx.Limits(max_keepalive_connections=50, max_connections=100)
+            )
+        return self._http_client
+
+    async def _dedupe(self, key: str, coro_factory):
+        existing = self._inflight.get(key)
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+        task = asyncio.create_task(coro_factory())
+        self._inflight[key] = task
+
+        def _cleanup(t, k=key):
+            if self._inflight.get(k) is t:
+                self._inflight.pop(k, None)
+            if not t.cancelled():
+                t.exception()
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
+    def _load_file_cache_sync(self) -> Dict[str, Any]:
+        if not os.path.exists(self.data_cache_file):
+            return {}
+        try:
+            with open(self.data_cache_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_file_cache_sync(self, cache_db: Dict[str, Any]):
+        tmp_path = f"{self.data_cache_file}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(cache_db, f, ensure_ascii=False)
+        os.replace(tmp_path, self.data_cache_file)
+
+    async def _read_file_cache(self, key: str, ttl_seconds: int):
+        if self._file_cache_mem is None:
+            async with self.data_cache_lock:
+                if self._file_cache_mem is None:
+                    self._file_cache_mem = await asyncio.to_thread(self._load_file_cache_sync)
+        cached_item = self._file_cache_mem.get(key)
+        if cached_item and (time.time() - cached_item.get("time", 0) < ttl_seconds):
+            return cached_item.get("data")
+        return None
+
+    async def _write_file_cache(self, key: str, data: Any):
+        slim_data = data
+        if isinstance(data, list) and (key.startswith("top_albums_") or key.startswith("atmos_albums_")):
+            slim_data = []
+            for item in data:
+                attr = item.get("attributes", {})
+                slim_item = {
+                    "id": item.get("id"),
+                    "type": item.get("type"),
+                    "attributes": {
+                        "name": attr.get("name"),
+                        "artistName": attr.get("artistName"),
+                        "artistUrl": attr.get("artistUrl"),
+                        "artwork": attr.get("artwork"),
+                        "releaseDate": attr.get("releaseDate"),
+                        "trackCount": attr.get("trackCount"),
+                        "editorialNotes": attr.get("editorialNotes", {}),
+                        "contentRating": attr.get("contentRating"),
+                        "audioTraits": attr.get("audioTraits", []),
+                        "genreNames": attr.get("genreNames", []),
+                        "isSingle": attr.get("isSingle", False),
+                        "upc": attr.get("upc")
+                    }
+                }
+                
+                rels = item.get("relationships", {})
+                if "artists" in rels:
+                    slim_item["relationships"] = {"artists": rels["artists"]}
+                    
+                slim_data.append(slim_item)
+                
+        elif isinstance(data, dict) and key.startswith("artist_detail_"):
+            attr = data.get("attributes", {})
+            slim_data = {
+                "id": data.get("id"),
+                "type": data.get("type"),
+                "attributes": {
+                    "name": attr.get("name"),
+                    "artwork": attr.get("artwork"),
+                    "url": attr.get("url"),
+                    "description": attr.get("description"),
+                    "editorialNotes": attr.get("editorialNotes", {})
+                }
+            }
+
+        async with self.data_cache_lock:
+            if self._file_cache_mem is None:
+                self._file_cache_mem = await asyncio.to_thread(self._load_file_cache_sync)
+            self._file_cache_mem[key] = {"data": slim_data, "time": time.time()}
+            snapshot = dict(self._file_cache_mem)
+            try:
+                await asyncio.to_thread(self._save_file_cache_sync, snapshot)
+            except Exception as e:
+                print(f"⚠️ [Cache] 写入 data_cache.json 失败: {e}")
 
     def _ensure_valid_token(self):
         current_time = time.time()
+        
         if self.token and current_time < self.token_expires:
             return self.token
 
-        if os.path.exists(self.token_cache_file):
+        if os.path.exists(self.config_file):
             try:
-                with open(self.token_cache_file, 'r') as f:
-                    cache_data = json.load(f)
-                if cache_data.get("token") and current_time < cache_data.get("expires_at", 0):
-                    self.token = cache_data["token"]
-                    self.token_expires = cache_data["expires_at"]
+                with open(self.config_file, 'r', encoding='utf-8') as f:
+                    cache_data = yaml.safe_load(f) or {}
+                cached_token = cache_data.get("developerToken", "")
+                cached_expires = float(cache_data.get("developerTokenExpiresAt", 0) or 0)
+                if cached_token and current_time < cached_expires:
+                    self.token = cached_token
+                    self.token_expires = cached_expires
                     return self.token
             except Exception:
                 pass
 
-        print("🔄 正在自动从 Apple Music 刷新 Bearer Token...")
+        print("🔄 正在自动从 Apple Music 获取全新 Bearer Token...")
         try:
             r = requests.get("https://music.apple.com", timeout=15)
             r.raise_for_status()
             
             import re
-            js_path_match = re.search(r'src="(/[^"]*index[^"]*\.js)"', r.text)
+            js_path_match = re.search(
+                r'/assets/index~[^/]+\.js',
+                r.text
+            )
             if not js_path_match: raise Exception("未找到包含Token的JS文件")
 
-            js_url = "https://music.apple.com" + js_path_match.group(1)
+            js_url = "https://music.apple.com" + js_path_match.group(0)
             js_content_res = requests.get(js_url, timeout=15)
             js_content_res.raise_for_status()
             
-            token_match = re.search(r'"(eyJhbGciOi[^"]+)"', js_content_res.text)
+            token_match = re.search(
+                r'eyJ[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+\.[A-Za-z0-9\-_=]+',
+                js_content_res.text
+            )
             if not token_match: raise Exception("JS文件中未匹配到Token")
 
-            new_token = token_match.group(1)
+            new_token = token_match.group(0)
             new_expires = current_time + 86400 * 7
 
             self.token = new_token
             self.token_expires = new_expires
 
             try:
-                with open(self.token_cache_file, 'w') as f:
-                    json.dump({"token": new_token, "expires_at": new_expires}, f)
+                cfg_data = {}
+                if os.path.exists(self.config_file):
+                    with open(self.config_file, 'r', encoding='utf-8') as f:
+                        cfg_data = yaml.safe_load(f) or {}
+                cfg_data["developerToken"] = new_token
+                cfg_data["developerTokenExpiresAt"] = new_expires
+                with open(self.config_file, 'w', encoding='utf-8') as f:
+                    yaml.safe_dump(cfg_data, f, allow_unicode=True, sort_keys=False)
             except Exception as e:
-                print(f"⚠️ Token 缓存文件保存到根目录失败 (暂用内存维持运行): {e}")
+                print(f"⚠️ Token 缓存保存到 config.yaml 失败 (暂用内存维持运行): {e}")
 
             print("✅ 成功获取并缓存全新 Apple Music Token！")
             return self.token
@@ -72,24 +748,47 @@ class AppleMusicAPI:
             print(f"❌ 自动获取 Token 失败: {e}")
             return self.token
 
-    def _get_media_user_token(self, target_storefront: str) -> str:
+    def _fetch_tokens_from_wrapper(self):
+        s = None
         try:
-            import yaml
-            import os
-            
-            config_path = "config.yaml" 
-            if os.path.exists(config_path):
-                with open(config_path, 'r', encoding='utf-8') as f:
-                    config = yaml.safe_load(f)
-                    for acc in config.get('accounts', []):
-                        if acc.get('storefront', '').lower() == target_storefront.lower():
-                            return acc.get('media-user-token', '')
-        except ImportError:
-            print("⚠️ [DEBUG] 未安装 pyyaml，无法解析 config.yaml, 请运行: pip install pyyaml")
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(60.0)
+            s.connect((WRAPPER_HOST, WRAPPER_PORT))
+            s.sendall(b"ACC:GET / HTTP/1.1\r\nHost: 127.0.0.1:wrapper\r\nConnection: close\r\n\r\n")
+            resp = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                resp += chunk
+            if b"\r\n\r\n" in resp:
+                body = resp.split(b"\r\n\r\n", 1)[1]
+                data = json.loads(body.decode("utf-8", errors="ignore"))
+                if isinstance(data, dict):
+                    return data
         except Exception as e:
-            print(f"⚠️ [DEBUG] 读取 config.yaml 提取 token 失败: {e}")
+            print(f"⚠️ [TOKEN] 请求 wrapper ACC 协议失败: {e}")
+        finally:
+            if s:
+                try:
+                    s.close()
+                except Exception:
+                    pass
+        return {}
+
+    def _get_media_user_token(self, target_storefront: str = "us"):
+        device_data = self._fetch_tokens_from_wrapper()
+        if isinstance(device_data, dict):
+            token = (
+                device_data.get("music_token")
+                or device_data.get("media_user_token")
+                or device_data.get("media-user-token")
+                or ""
+            )
+            if token:
+                return str(token).strip()
+            print(f"[Lyrics DEBUG] wrapper 未返回 music_token | keys={list(device_data.keys())}")
         return ""
-    
     
     @property
     def headers(self):
@@ -108,14 +807,34 @@ class AppleMusicAPI:
 
     def _format_artwork(self, url: str) -> str:
         if not url: return ""
-        return url.replace("{w}", "300").replace("{h}", "300").replace("{f}", "jpg")
+        return url.replace("{w}", "600").replace("{h}", "600").replace("{c}", "bb").replace("{f}", "jpg")
 
     def format_artwork(self, url: str) -> str:
         return self._format_artwork(url)
 
+    def _is_generic_apple_desc(self, text: str) -> bool:
+        clean = re.sub(r'<[^>]+>', '', str(text or "")).strip()
+        if not clean:
+            return True
+        lower = clean.lower()
+        if "apple music" in lower:
+            if any(p in lower for p in (
+                "在 apple music 上收听", "在 apple music 上聆听", "在 apple music 上欣赏",
+                "在 apple music 上播放", "在 apple music 播放", "apple music 上收听",
+                "热门歌曲和专辑", "listen to ", "find top songs and albums",
+                "songs. duration:", "song. duration:"
+            )):
+                return True
+        if re.search(r'\d+\s*首歌曲[。.,，\s]*时长[:：]', clean):
+            return True
+        if re.search(r'\d+\s*songs?\.\s*duration:', lower):
+            return True
+        return False
+
     async def search(self, keyword: str, limit: int = 20, types: str = "songs,albums,artists") -> Dict[str, Any]:
+        keyword = re.sub(r'\([TQ]\)\s*', '', keyword)
         safe_limit = min(limit, 25)
-        url = f"{self.base_url}/catalog/{self.storefront}/search"
+        url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/search"
         
         params = {
             "term": keyword,
@@ -147,11 +866,18 @@ class AppleMusicAPI:
             return resp.json().get("data", [{}])[0]
 
     async def get_album_detail(self, album_id: str) -> dict:
-        url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/albums/{album_id}?include=artists,tracks,composers&extend=tracks:composers"
+        storefronts = [self.storefront]
+        if "us" not in storefronts:
+            storefronts.append("us")
         async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(url, headers=self.headers)
-            if resp.status_code != 200: raise Exception("Album not found")
-            return resp.json().get("data", [{}])[0]
+            for sf in storefronts:
+                url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums/{album_id}?include=artists,tracks,composers&extend=editorialNotes,tracks:composers"
+                resp = await client.get(url, headers=self.headers)
+                if resp.status_code == 200:
+                    data = resp.json().get("data", [])
+                    if data:
+                        return data[0]
+        raise Exception("Album not found")
 
     async def get_songs_by_ids(self, song_ids: list) -> list:
         if not song_ids: return []
@@ -168,17 +894,36 @@ class AppleMusicAPI:
             print(f"❌ [API] 批量获取曲目元数据失败: {e}")
         return []
               
+    _artist_detail_cache = {}
+    _artist_detail_lock = asyncio.Lock()
+
     async def get_artist_detail(self, artist_id: str) -> dict:
-        url = f"{self.base_url}/catalog/{self.storefront}/artists/{artist_id}"
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+        cache_key = f"artist_detail_{self.storefront}_{artist_id}"
+        
+        cached_data = await self._read_file_cache(cache_key, 3600)
+        if cached_data:
+            attr = cached_data.setdefault("attributes", {})
+            if attr.get("description") and self._is_generic_apple_desc(attr.get("description")):
+                attr["description"] = ""
+            cached_name = str(attr.get("name", "") or "").strip()
+            if cached_name:
+                self.artist_name_id_cache[cached_name.lower()] = str(cached_data.get("id") or artist_id)
+            return cached_data
+
+        async def _fetch():
+            cached_again = await self._read_file_cache(cache_key, 3600)
+            if cached_again:
+                return cached_again
+
+            url = f"{self.base_url}/catalog/{self.storefront}/artists/{artist_id}?extend=editorialNotes"
+            client = self._get_http_client()
             try:
-                resp = await client.get(url, headers=self.headers)
+                resp = await client.get(url, headers=self.headers, timeout=10.0)
                 if resp.status_code != 200:
                     print(f"⚠️ [API] 歌手 ID {artist_id} 未找到，尝试网页检索...")
                     web_url = f"https://music.apple.com/{self.storefront}/artist/{artist_id}"
-                    web_resp = await client.get(web_url, headers={'User-Agent': 'Mozilla/5.0'})
+                    web_resp = await client.get(web_url, headers={'User-Agent': 'Mozilla/5.0'}, timeout=8.0)
                     if web_resp.status_code == 200:
-                        import re
                         m_id = re.search(r'apple-music-artist/(\d+)', web_resp.text)
                         if m_id and m_id.group(1) != artist_id:
                             print(f"🔄 发现新 ID: {m_id.group(1)}，重新获取...")
@@ -190,116 +935,2305 @@ class AppleMusicAPI:
                 
                 if artist_node:
                     attr = artist_node.setdefault("attributes", {})
-                    import re, html, json
-                    web_url = f"https://music.apple.com/{self.storefront}/artist/{artist_id}"
-                    web_resp = await client.get(web_url, headers={'User-Agent': 'Mozilla/5.0'})
-                    if web_resp.status_code == 200:
-                        m = re.search(r'"description":"([^"\\]*(?:\\.[^"\\]*)*)"', web_resp.text)
-                        if m:
-                            try:
-                                clean_desc = json.loads(f'"{m.group(1)}"')
-                                attr["description"] = html.unescape(clean_desc)
-                            except: pass
+                    if attr.get("name"):
+                        self.artist_name_id_cache[str(attr["name"]).strip().lower()] = str(artist_node.get("id") or artist_id)
+                    await self._write_file_cache(cache_key, artist_node)
+                            
                 return artist_node
             except Exception as e:
                 print(f"❌ [get_artist_detail] 内部异常: {e}")
                 return {}
 
-    async def get_artist_albums(self, artist_id: str, limit: int = 100, offset: int = 0) -> list:
-        url = f"{self.base_url}/catalog/{self.storefront}/artists/{artist_id}/albums"
-        params = {"limit": limit, "offset": offset}
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(url, headers=self.headers, params=params)
-            if resp.status_code != 200: return []
-            return resp.json().get("data", [])
+        return await self._dedupe(cache_key, _fetch)
 
-    async def get_lyrics(self, song_id: str) -> str:
-        if song_id in self.lyric_cache:
-            return self.lyric_cache[song_id]
+    async def get_artist_description(self, artist_id: str, artist_data: dict = None) -> str:
+        cache_key = f"{self.storefront}_{artist_id}"
+        if artist_id and cache_key in self.artist_desc_cache:
+            return self.artist_desc_cache[cache_key]
+
+        async def _fetch():
+            if artist_id and cache_key in self.artist_desc_cache:
+                return self.artist_desc_cache[cache_key]
+
+            local_artist_data = artist_data
+            if local_artist_data is None and artist_id:
+                local_artist_data = await self.get_artist_detail(artist_id)
+
+            attr = (local_artist_data or {}).get("attributes", {})
+            editorial = attr.get("editorialNotes") or {}
+            desc = editorial.get("standard") or attr.get("description") or (local_artist_data or {}).get("description") or ""
+            desc = re.sub(r'<[^>]+>', '', str(desc)).strip()
+            if self._is_generic_apple_desc(desc):
+                desc = ""
+
+            if not desc and artist_id:
+                detail_url = f"https://music.apple.com/{self.storefront}/artist/{artist_id}"
+                web_headers = {
+                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                    'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
+                }
+                try:
+                    d_resp = await self._get_http_client().get(detail_url, headers=web_headers, timeout=6.0)
+                    if d_resp.status_code == 200:
+                        m_desc = re.search(r'"description":"([^"\\]*(?:\\.[^"\\]*)*)"', d_resp.text)
+                        if m_desc:
+                            try:
+                                clean_desc = json.loads(f'"{m_desc.group(1)}"')
+                                desc = html.unescape(clean_desc)
+                            except Exception:
+                                pass
+                        desc = re.sub(r'<[^>]+>', '', str(desc)).strip()
+                        if self._is_generic_apple_desc(desc):
+                            desc = ""
+                except Exception:
+                    pass
+
+            if not desc:
+                artist_name = attr.get("name", "")
+                if artist_name:
+                    desc = await self.netease.search_and_get_artist_desc(artist_name)
+
+            if not desc:
+                short_desc = re.sub(r'<[^>]+>', '', str(editorial.get("short") or "")).strip()
+                if not self._is_generic_apple_desc(short_desc):
+                    desc = short_desc
+
+            if artist_id:
+                self.artist_desc_cache[cache_key] = desc
+            return desc
+
+        if artist_id:
+            return await self._dedupe(f"artist_desc_{cache_key}", _fetch)
+        return await _fetch()
+
+    async def get_album_description(self, album_id: str, album_data: dict = None) -> str:
+        cache_key = f"{self.storefront}_{album_id}"
+        if album_id and cache_key in self.album_desc_cache:
+            return self.album_desc_cache[cache_key]
+
+        if album_data is None and album_id:
+            try:
+                album_data = await self.get_album_detail(album_id)
+            except Exception:
+                album_data = {}
+
+        attr = (album_data or {}).get("attributes", {})
+        editorial = attr.get("editorialNotes") or {}
+        desc = editorial.get("standard") or attr.get("description") or ""
+        desc = re.sub(r'<[^>]+>', '', str(desc)).strip()
+        if self._is_generic_apple_desc(desc):
+            desc = ""
+
+        if not desc and album_id:
+            detail_url = f"https://music.apple.com/{self.storefront}/album/{album_id}"
+            web_headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
+            }
+            try:
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as web_client:
+                    d_resp = await web_client.get(detail_url, headers=web_headers)
+                    if d_resp.status_code == 200:
+                        m_desc = re.search(r'"description":"([^"\\]*(?:\\.[^"\\]*)*)"', d_resp.text)
+                        if m_desc:
+                            try:
+                                clean_desc = json.loads(f'"{m_desc.group(1)}"')
+                                desc = html.unescape(clean_desc)
+                            except Exception:
+                                pass
+                        desc = re.sub(r'<[^>]+>', '', str(desc)).strip()
+                        if self._is_generic_apple_desc(desc):
+                            desc = ""
+            except Exception:
+                pass
+
+        if not desc:
+            album_name = attr.get("name", "")
+            artist_name = attr.get("artistName", "")
+            if album_name:
+                desc = await self.netease.search_and_get_album_desc(album_name, artist_name)
+
+        if not desc:
+            short_desc = re.sub(r'<[^>]+>', '', str(editorial.get("short") or "")).strip()
+            if not self._is_generic_apple_desc(short_desc):
+                desc = short_desc
+
+        if desc and album_id:
+            self.album_desc_cache[cache_key] = desc
+        return desc
+
+    async def get_similar_albums(self, album_id: str, max_pages: int = 3) -> list:
+        cache_key = f"{self.storefront}_{album_id}"
+        if cache_key in self.similar_albums_cache:
+            return self.similar_albums_cache[cache_key]
+
+        l_param = self._lang_param_for(self.storefront).split(",")[0]
+        base_url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/albums/{album_id}/view/you-might-also-like"
+        first_query = urllib.parse.urlencode({
+            "l": l_param,
+            "art[url]": "f",
+            "extend": "artistUrl",
+            "format[resources]": "map",
+            "include[songs]": "artists,composers",
+            "limit": "20",
+            "platform": "web"
+        })
+        fetch_url = f"{base_url}?{first_query}"
+
+        results = []
+        seen_ids = {str(album_id)}
+        pages_fetched = 0
+
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            while fetch_url and pages_fetched < max_pages:
+                try:
+                    resp = await client.get(fetch_url, headers=self.headers)
+                    if resp.status_code != 200:
+                        break
+                    payload = resp.json()
+                    albums_map = payload.get("resources", {}).get("albums", {}) or {}
+                    data_list = payload.get("data", []) or []
+
+                    for ref in data_list:
+                        aid = str(ref.get("id", ""))
+                        if not aid or aid in seen_ids:
+                            continue
+                        item = albums_map.get(aid) or (ref if ref.get("attributes") else None)
+                        if item and item.get("attributes"):
+                            seen_ids.add(aid)
+                            results.append(item)
+
+                    for aid, item in albums_map.items():
+                        aid_str = str(aid)
+                        if aid_str not in seen_ids and item.get("attributes"):
+                            seen_ids.add(aid_str)
+                            results.append(item)
+
+                    next_href = payload.get("next") or ""
+                    if next_href:
+                        next_full = next_href if next_href.startswith("http") else f"https://amp-api.music.apple.com{next_href}"
+                        parsed = urllib.parse.urlsplit(next_full)
+                        q_dict = dict(urllib.parse.parse_qsl(parsed.query))
+                        q_dict.setdefault("l", l_param)
+                        q_dict["art[url]"] = "f"
+                        q_dict["extend"] = "artistUrl"
+                        q_dict["format[resources]"] = "map"
+                        q_dict["include[songs]"] = "artists,composers"
+                        q_dict["limit"] = "25"
+                        q_dict["platform"] = "web"
+                        fetch_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
+                    else:
+                        fetch_url = ""
+                    pages_fetched += 1
+                except Exception:
+                    break
+
+        if results:
+            self.similar_albums_cache[cache_key] = results
+        return results
+
+    async def get_artist_top_songs(self, artist_id: str, limit: int = 100) -> list:
+        cache_key = f"{self.storefront}_{artist_id}"
+        if cache_key in self.artist_top_songs_cache:
+            return self.artist_top_songs_cache[cache_key][:limit]
+
+        l_param = self._lang_param_for(self.storefront).split(",")[0]
+        collection_id = f"artists_{artist_id}_default.marker.TopSongs"
+        editorial_url = f"https://amp-api.music.apple.com/v1/editorial/{self.storefront}/canvas-shelves-collection/{collection_id}"
+        params = {
+            "l": l_param,
+            "art[url]": "f",
+            "extend": "plainEditorialNotes,seeAllDisplay",
+            "format[resources]": "map",
+            "include": "contents",
+            "limit[contents]": "100",
+            "omit[resource]": "autos",
+            "platform": "web"
+        }
+
+        songs = []
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            try:
+                resp = await client.get(editorial_url, headers=self.headers, params=params)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    resources = payload.get("resources", {}) or {}
+                    shelf_map = resources.get("canvas-shelves-collection", {}) or {}
+                    shelf = shelf_map.get(collection_id) or (next(iter(shelf_map.values()), {}) if shelf_map else {})
+                    content_refs = shelf.get("relationships", {}).get("contents", {}).get("data", []) or []
+                    songs_map = dict(resources.get("songs", {}) or {})
+
+                    ordered_ids = [
+                        str(item.get("id")) for item in content_refs
+                        if item.get("type") == "songs" and item.get("id")
+                    ]
+                    missing_ids = [
+                        sid for sid in ordered_ids
+                        if sid not in songs_map
+                        or not songs_map[sid].get("attributes")
+                        or not songs_map[sid].get("attributes", {}).get("artwork", {}).get("url")
+                        or not songs_map[sid].get("relationships", {}).get("albums", {}).get("data")
+                    ]
+                    if missing_ids:
+                        for i in range(0, len(missing_ids), 50):
+                            fetched = await self.get_songs_by_ids(missing_ids[i:i + 50])
+                            for s in fetched:
+                                if s.get("id"):
+                                    songs_map[str(s["id"])] = s
+
+                    for sid in ordered_ids:
+                        s_obj = songs_map.get(sid)
+                        if s_obj and s_obj.get("attributes"):
+                            songs.append(s_obj)
+            except Exception:
+                pass
+
+            if not songs:
+                fallback_storefronts = [self.storefront]
+                if "us" not in fallback_storefronts:
+                    fallback_storefronts.append("us")
+                for sf in fallback_storefronts:
+                    try:
+                        fallback_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/artists/{artist_id}/view/top-songs"
+                        fb_resp = await client.get(
+                            fallback_url,
+                            headers=self.headers,
+                            params={"limit": "100", "include": "artists,albums,composers", "l": l_param}
+                        )
+                        if fb_resp.status_code == 200:
+                            songs = fb_resp.json().get("data", []) or []
+                            if songs:
+                                break
+                    except Exception:
+                        continue
+
+        if songs:
+            self.artist_top_songs_cache[cache_key] = songs
+        return songs[:limit]
+
+    async def get_similar_album_songs(self, album_id: str, count: int = 20) -> list:
+        similar_albums = await self.get_similar_albums(album_id)
+        if not similar_albums:
+            return []
+
+        picked_albums = random.sample(similar_albums, min(len(similar_albums), 15))
+        album_ids = [str(al["id"]) for al in picked_albums if al.get("id")]
+        if not album_ids:
+            return []
+
+        all_tracks = []
+        seen_track_ids = set()
+
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+            for i in range(0, len(album_ids), 10):
+                chunk = album_ids[i:i + 10]
+                batch_url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/albums?ids={','.join(chunk)}&include=artists,tracks,composers"
+                try:
+                    resp = await client.get(batch_url, headers=self.headers)
+                    if resp.status_code != 200:
+                        continue
+                    for al in (resp.json().get("data", []) or []):
+                        al_id = str(al.get("id", ""))
+                        tracks = al.get("relationships", {}).get("tracks", {}).get("data", []) or []
+                        for t in tracks:
+                            tid = str(t.get("id", ""))
+                            if not tid or tid in seen_track_ids or t.get("type") != "songs" or not t.get("attributes"):
+                                continue
+                            rels = t.setdefault("relationships", {})
+                            if al_id and not rels.get("albums", {}).get("data"):
+                                rels["albums"] = {"data": [{"id": al_id, "type": "albums"}]}
+                            seen_track_ids.add(tid)
+                            all_tracks.append(t)
+                except Exception:
+                    continue
+
+        if not all_tracks:
+            return []
+
+        return random.sample(all_tracks, min(count, len(all_tracks)))
+
+    async def get_artist_albums(self, artist_id: str, limit: int = 100, offset: int = 0) -> list:
+        cache_key = f"{self.storefront}_{artist_id}_{limit}_{offset}"
+        if cache_key in self.artist_albums_cache:
+            return self.artist_albums_cache[cache_key]
+
+        async def _fetch():
+            if cache_key in self.artist_albums_cache:
+                return self.artist_albums_cache[cache_key]
+            url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/artists/{artist_id}/albums"
+            params = {"limit": limit, "offset": offset}
+            resp = await self._get_http_client().get(url, headers=self.headers, params=params, timeout=15.0)
+            if resp.status_code != 200:
+                return []
+            data = resp.json().get("data", [])
+            self.artist_albums_cache[cache_key] = data
+            return data
+
+        return await self._dedupe(f"artist_albums_{cache_key}", _fetch)
+
+    async def get_artist_music_videos(self, artist_id: str, max_pages: int = 8) -> list:
+        cache_key = f"{self.storefront}_{artist_id}"
+        if cache_key in self.artist_videos_cache:
+            return self.artist_videos_cache[cache_key]
+
+        async def _fetch():
+            if cache_key in self.artist_videos_cache:
+                return self.artist_videos_cache[cache_key]
+
+            storefronts = [self.storefront]
+            if "us" not in storefronts:
+                storefronts.append("us")
+
+            videos = []
+            got_ok = False
+            client = self._get_http_client()
+            for sf in storefronts:
+                sf_videos = []
+                seen_ids = set()
+                offset = 0
+                pages_fetched = 0
+                while pages_fetched < max_pages:
+                    url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/artists/{artist_id}/music-videos"
+                    params = {"limit": 25, "offset": offset}
+                    try:
+                        resp = await client.get(url, headers=self.headers, params=params)
+                        if resp.status_code != 200:
+                            break
+                        got_ok = True
+                        payload = resp.json()
+                        data = payload.get("data", []) or []
+                        if not data:
+                            break
+                        for item in data:
+                            vid = str(item.get("id", ""))
+                            if not vid or vid in seen_ids:
+                                continue
+                            seen_ids.add(vid)
+                            self.music_video_cache[vid] = item
+                            sf_videos.append(item)
+                        next_href = payload.get("next") or ""
+                        if not next_href:
+                            break
+                        m_off = re.search(r'offset=(\d+)', next_href)
+                        if m_off:
+                            next_offset = int(m_off.group(1))
+                            if next_offset <= offset:
+                                break
+                            offset = next_offset
+                        else:
+                            if len(data) < 25:
+                                break
+                            offset += len(data)
+                        pages_fetched += 1
+                    except Exception:
+                        break
+                if sf_videos:
+                    videos = sf_videos
+                    break
+
+            videos.sort(key=lambda x: str(x.get("attributes", {}).get("releaseDate") or ""), reverse=True)
+            if got_ok:
+                self.artist_videos_cache[cache_key] = videos
+            return videos
+
+        return await self._dedupe(f"artist_videos_{cache_key}", _fetch)
+
+    async def get_music_video_detail(self, video_id: str) -> dict:
+        vid = str(video_id)
+        if vid in self.music_video_cache:
+            return self.music_video_cache[vid]
 
         storefronts = [self.storefront]
-        if self.storefront != "us": 
+        if "us" not in storefronts:
+            storefronts.append("us")
+
+        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
+            for sf in storefronts:
+                url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/music-videos/{vid}?include=artists&extend=extendedAssetUrls"
+                try:
+                    resp = await client.get(url, headers=self.headers)
+                    if resp.status_code == 200:
+                        data = resp.json().get("data", [])
+                        if data:
+                            self.music_video_cache[vid] = data[0]
+                            return data[0]
+                except Exception:
+                    continue
+        return {}
+
+    def _get_worker_url(self) -> str:
+        if not self.active_workers:
+            return "https://amp-api.music.apple.com/v1"
+        idx = self.current_worker_idx % len(self.active_workers)
+        base = self.active_workers[idx].rstrip("/")
+        if base.endswith("/v1"):
+            return base
+        return f"{base}/v1"
+
+    def _rotate_worker(self):
+        if len(self.active_workers) <= 1:
+            return
+        old_idx = self.current_worker_idx
+        self.current_worker_idx = (self.current_worker_idx + 1) % len(self.active_workers)
+        print(f"⚠️ [Worker] 节点 {old_idx} 故障/限流，切换至节点 {self.current_worker_idx} ({self.active_workers[self.current_worker_idx]})")
+
+    def _normalize_lyric_lang(self, lang: str) -> str:
+        val = str(lang or "").strip().lower()
+        if not val:
+            return ""
+        sf_pairs = [
+            ("jp", "jp"), ("ja", "jp"), ("tw", "tw"), ("hant", "tw"), ("hk", "hk"), ("mo", "mo"),
+            ("kr", "kr"), ("ko", "kr"), ("us", "us"), ("gb", "gb"), ("ca", "ca"), ("au", "au"),
+            ("nz", "nz"), ("sg", "sg"), ("my", "my"), ("in", "in"), ("fr", "fr"), ("de", "de"),
+            ("ch", "ch"), ("at", "at"), ("es", "es"), ("mx", "mx"), ("ar", "ar"), ("cl", "cl"),
+            ("co", "co"), ("it", "it"), ("ru", "ru"), ("pt", "pt"), ("br", "br"), ("nl", "nl"),
+            ("se", "se"), ("no", "no"), ("dk", "dk"), ("fi", "fi"), ("pl", "pl"), ("tr", "tr"),
+            ("id", "id"), ("th", "th"), ("vn", "vn"), ("vi", "vn"), ("sa", "sa"), ("ae", "ae"),
+            ("cn", "cn"), ("hans", "cn")
+        ]
+        exact = dict(sf_pairs)
+        if val in exact:
+            return exact[val]
+        m = re.search(r'(?i)[a-z]{2}-([a-z]{2})', val)
+        if m:
+            region = m.group(1).lower()
+            if region in exact:
+                return exact[region]
+        for k, v in sf_pairs:
+            if k in val:
+                return v
+        return val
+
+    def _lang_param_for(self, sf: str) -> str:
+        lang_map = {
+            "cn": "zh-Hans-CN,zh-Hans;q=0.9",
+            "tw": "zh-Hant-TW,zh-Hant;q=0.9",
+            "hk": "zh-Hant-HK,zh-Hant;q=0.9",
+            "mo": "zh-Hant-HK,zh-Hant;q=0.9",
+            "jp": "ja-JP,ja;q=0.9",
+            "kr": "ko-KR,ko;q=0.9",
+            "us": "en-US,en;q=0.9",
+            "gb": "en-GB,en;q=0.9",
+            "ca": "en-CA,fr-CA;q=0.9",
+            "au": "en-AU,en;q=0.9",
+            "nz": "en-NZ,en;q=0.9",
+            "sg": "en-SG,zh-Hans-SG;q=0.9",
+            "my": "ms-MY,en-MY;q=0.9",
+            "in": "en-IN,hi-IN;q=0.9",
+            "fr": "fr-FR,fr;q=0.9",
+            "de": "de-DE,de;q=0.9",
+            "ch": "de-CH,fr-CH,it-CH;q=0.9",
+            "at": "de-AT,de;q=0.9",
+            "es": "es-ES,es;q=0.9",
+            "mx": "es-MX,es;q=0.9",
+            "ar": "es-419,es;q=0.9",
+            "cl": "es-419,es;q=0.9",
+            "co": "es-419,es;q=0.9",
+            "it": "it-IT,it;q=0.9",
+            "pt": "pt-PT,pt;q=0.9",
+            "br": "pt-BR,pt;q=0.9",
+            "ru": "ru-RU,ru;q=0.9",
+            "nl": "nl-NL,nl;q=0.9",
+            "se": "sv-SE,sv;q=0.9",
+            "no": "nb-NO,no;q=0.9",
+            "dk": "da-DK,da;q=0.9",
+            "fi": "fi-FI,fi;q=0.9",
+            "pl": "pl-PL,pl;q=0.9",
+            "tr": "tr-TR,tr;q=0.9",
+            "id": "id-ID,id;q=0.9",
+            "th": "th-TH,th;q=0.9",
+            "vn": "vi-VN,vi;q=0.9",
+            "sa": "ar-SA,en-US;q=0.9",
+            "ae": "ar-SA,en-US;q=0.9"
+        }
+        return lang_map.get(sf, "en-US,en;q=0.9")
+
+    def _target_prefix_for(self, sf: str) -> str:
+        prefix_map = {
+            "jp": "ja",
+            "kr": "ko",
+            "fr": "fr",
+            "ca": "fr",
+            "de": "de",
+            "ch": "de",
+            "at": "de",
+            "es": "es",
+            "mx": "es",
+            "ar": "es",
+            "cl": "es",
+            "co": "es",
+            "it": "it",
+            "ru": "ru",
+            "br": "pt",
+            "pt": "pt",
+            "nl": "nl",
+            "se": "sv",
+            "no": "nb",
+            "dk": "da",
+            "fi": "fi",
+            "pl": "pl",
+            "tr": "tr",
+            "id": "id",
+            "th": "th",
+            "vn": "vi",
+            "my": "ms",
+            "sa": "ar",
+            "ae": "ar"
+        }
+        return prefix_map.get(sf, "en")
+
+    def _build_worker_client(self, timeout: float = 10.0) -> httpx.AsyncClient:
+        if self.socks5_proxy_enabled and self.socks5_proxy:
+            proxy_url = self.socks5_proxy
+            if "://" not in proxy_url:
+                proxy_url = f"socks5h://{proxy_url}"
+            try:
+                return httpx.AsyncClient(timeout=timeout, proxy=proxy_url, verify=False)
+            except TypeError:
+                pass
+            except ValueError:
+                if proxy_url.lower().startswith("socks5h://"):
+                    try:
+                        return httpx.AsyncClient(timeout=timeout, proxy="socks5://" + proxy_url[10:], verify=False)
+                    except Exception as e:
+                        print(f"[Lyrics DEBUG] 初始化 SOCKS5 代理客户端失败: {e}")
+                        return httpx.AsyncClient(timeout=timeout, verify=False)
+            except Exception as e:
+                print(f"[Lyrics DEBUG] 初始化 SOCKS5 代理客户端失败 ({proxy_url}): {e}")
+                return httpx.AsyncClient(timeout=timeout, verify=False)
+            try:
+                return httpx.AsyncClient(timeout=timeout, proxies=proxy_url, verify=False)
+            except ValueError:
+                if proxy_url.lower().startswith("socks5h://"):
+                    try:
+                        return httpx.AsyncClient(timeout=timeout, proxies="socks5://" + proxy_url[10:], verify=False)
+                    except Exception as e:
+                        print(f"[Lyrics DEBUG] 初始化 SOCKS5 代理客户端失败: {e}")
+                        return httpx.AsyncClient(timeout=timeout, verify=False)
+            except Exception as e:
+                print(f"[Lyrics DEBUG] 初始化 SOCKS5 代理客户端失败 ({proxy_url}): {e}")
+                return httpx.AsyncClient(timeout=timeout, verify=False)
+        return httpx.AsyncClient(timeout=timeout, verify=False)
+
+    async def _lyric_safe_get(self, worker_client: httpx.AsyncClient, direct_client: httpx.AsyncClient, path: str, headers: dict, params: dict):
+        if self.active_workers:
+            worker_headers = dict(headers)
+            worker_headers["X-Target-Host"] = "amp-api.music.apple.com"
+            max_retries = len(self.active_workers)
+            for _ in range(max_retries):
+                url_base = self._get_worker_url()
+                full_url = f"{url_base}{path}"
+                try:
+                    resp = await worker_client.get(full_url, headers=worker_headers, params=params)
+                    if resp.status_code == 200:
+                        return resp, f"worker:{url_base}"
+                    snippet = resp.text[:160].replace("\n", " ")
+                    print(f"[Lyrics DEBUG] Worker 返回非200: url={full_url}, status={resp.status_code}, body={snippet}")
+                    if resp.status_code in (429, 502, 503, 504):
+                        if len(self.active_workers) > 1:
+                            self._rotate_worker()
+                            continue
+                        break
+                    break
+                except Exception as e:
+                    print(f"[Lyrics DEBUG] Worker 请求异常: url={full_url}, err={e}")
+                    if len(self.active_workers) > 1:
+                        self._rotate_worker()
+                        continue
+                    break
+        direct_url = f"https://amp-api.music.apple.com/v1{path}"
+        try:
+            resp = await direct_client.get(direct_url, headers=headers, params=params)
+            if resp.status_code != 200:
+                snippet = resp.text[:160].replace("\n", " ")
+                print(f"[Lyrics DEBUG] Apple 直连返回非200: url={direct_url}, status={resp.status_code}, body={snippet}")
+            return resp, "direct"
+        except Exception as e:
+            print(f"[Lyrics DEBUG] Apple 直连请求异常: url={direct_url}, err={e}")
+            return None, "direct"
+
+    def _extract_spatial_lyric_offset(self, ttml: str) -> float:
+        for match in re.finditer(r'(?is)<audio\b([^>]*)>', ttml):
+            attrs = match.group(1)
+            if re.search(r'''(?i)\brole\s*=\s*["']spatial["']''', attrs):
+                off_match = re.search(r'''(?i)\blyricOffset\s*=\s*["']([^"']+)["']''', attrs)
+                if off_match:
+                    try:
+                        val = float(off_match.group(1).strip().rstrip("s"))
+                        if math.isfinite(val):
+                            return val
+                    except Exception:
+                        pass
+        return 0.0
+
+    async def get_lyrics(self, song_id: str, client_storefront: str = None, title: str = "", artist: str = "", is_atmos: Optional[bool] = None) -> str:
+        target_sf = self._normalize_lyric_lang(client_storefront) if client_storefront else (self.lyrics_lang or self.storefront)
+        use_atmos = stream_engine.is_track_atmos(song_id) if is_atmos is None else bool(is_atmos)
+        cache_key = f"{song_id}_{target_sf}_{use_atmos}"
+        if cache_key in self.lyric_cache:
+            cached_src, cached_lrc = self.lyric_cache[cache_key]
+            print(f"[Lyrics DEBUG] 来源: {cached_src} (缓存命中) | song_id={song_id}, lang={target_sf}, atmos={use_atmos}, len={len(cached_lrc)}")
+            return cached_lrc
+
+        storefronts = []
+        if self.storefront:
+            storefronts.append(self.storefront)
+        if target_sf and target_sf not in storefronts:
+            storefronts.append(target_sf)
+        if "us" not in storefronts: 
             storefronts.append("us")
             
         lrc_types = ["syllable-lyrics", "lyrics"]
-            
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            for sf in storefronts:
-                my_media_user_token = self._get_media_user_token(sf)
-                cookies = {}
-                if my_media_user_token and len(my_media_user_token) > 50:
-                    cookies["media-user-token"] = my_media_user_token
+        lang_param = self._lang_param_for(target_sf)
+        my_media_user_token = await asyncio.to_thread(self._get_media_user_token, self.storefront)
+        print(f"[Lyrics DEBUG] 开始获取歌词 | song_id={song_id}, target_lang={target_sf}, atmos={use_atmos}, l={lang_param}, storefronts={storefronts}, wrapper_token_len={len(my_media_user_token)}, proxy={self.socks5_proxy if self.socks5_proxy_enabled else 'off'}")
+        print(f"[Lyrics DEBUG] Media-User-Token: {my_media_user_token}")
 
+        req_headers = dict(self.headers)
+        if my_media_user_token and len(my_media_user_token) > 40:
+            req_headers["Music-User-Token"] = my_media_user_token
+            req_headers["Media-User-Token"] = my_media_user_token
+            req_headers["Cookie"] = f"media-user-token={my_media_user_token}"
+            
+        async with self._build_worker_client(timeout=10.0) as worker_client, httpx.AsyncClient(timeout=10.0, verify=False) as direct_client:
+            for sf in storefronts:
                 for ltype in lrc_types:
-                    url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/songs/{song_id}/{ltype}"
+                    path = f"/catalog/{sf}/songs/{song_id}/{ltype}"
                     params = {
-                        "l": "zh-Hans-CN,zh-Hans;q=0.8,zh-Hant;q=0.6,en-US;q=0.4",
+                        "l": lang_param,
                         "extend": "ttmlLocalizations"
                     }    
                     
                     try:
-                        resp = await client.get(url, headers=self.headers, params=params, cookies=cookies)
-                        if resp.status_code == 200:
+                        resp, via = await self._lyric_safe_get(worker_client, direct_client, path, req_headers, params)
+                        if resp and resp.status_code == 200:
                             data = resp.json().get("data", [])
-                            if not data: continue
+                            if not data:
+                                print(f"[Lyrics DEBUG] Apple 200 但 data 为空 | sf={sf}, type={ltype}, via={via}")
+                                continue
                                 
                             attrs = data[0].get("attributes", {})
-                            ttml = attrs.get("ttmlLocalizations") or attrs.get("ttml", "")
+                            ttml_val = attrs.get("ttmlLocalizations") or attrs.get("ttml", "")
+                            if isinstance(ttml_val, dict):
+                                ttml = (
+                                    ttml_val.get(target_sf)
+                                    or ttml_val.get("cn")
+                                    or ttml_val.get("en")
+                                    or next(iter(ttml_val.values()), "")
+                                )
+                            else:
+                                ttml = ttml_val if isinstance(ttml_val, str) else ""
+                            if not ttml:
+                                print(f"[Lyrics DEBUG] Apple 200 但 ttml 为空 | sf={sf}, type={ltype}, via={via}")
+                                continue
                             
-                            if not ttml: continue
-                                
-                            final_lrc = self._parse_ttml_to_lrc(ttml)
-                            
+                            offset_sec = self._extract_spatial_lyric_offset(ttml) if use_atmos else 0.0
+                            final_lrc = self._parse_ttml_to_lrc(ttml, target_sf, offset_sec)
                             if final_lrc:
-                                self.lyric_cache[song_id] = final_lrc
-                                
-                            return final_lrc
+                                self.lyric_cache[cache_key] = ("Apple Music", final_lrc)
+                                print(f"[Lyrics DEBUG] 来源: Apple Music | song_id={song_id}, sf={sf}, type={ltype}, lang={target_sf}, atmos={use_atmos}, offset={offset_sec}, via={via}, len={len(final_lrc)}")
+                                return final_lrc
+                            else:
+                                print(f"[Lyrics DEBUG] Apple TTML 解析结果为空 | sf={sf}, type={ltype}, via={via}")
                             
-                    except Exception:
+                    except Exception as e:
+                        print(f"[Lyrics DEBUG] 处理 Apple 歌词异常 | sf={sf}, type={ltype}, err={e}")
                         continue
-                        
+
+        print(f"[Lyrics DEBUG] Apple Music 歌词获取失败 (song_id={song_id})，准备回退网易云兜底")
+        if not title:
+            try:
+                song_data = await self.get_song_detail(song_id)
+                attr = song_data.get("attributes", {})
+                title = attr.get("name", "")
+                artist = artist or attr.get("artistName", "")
+            except Exception as e:
+                print(f"[Lyrics DEBUG] 补全歌曲名用于网易云兜底失败: {e}")
+
+        if title:
+            fallback_lrc = await self.netease.search_and_get_lyrics(title, artist)
+            if fallback_lrc:
+                self.lyric_cache[cache_key] = ("Netease", fallback_lrc)
+                return fallback_lrc
+
+        print(f"[Lyrics DEBUG] Apple Music 与网易云均未获取到歌词 | song_id={song_id}, title='{title}', artist='{artist}'")
         return ""
 
-    def _parse_ttml_to_lrc(self, ttml: str) -> str:
+    def _parse_time_seconds(self, time_str: str) -> Optional[float]:
+        cleaned = time_str.strip().rstrip("s")
         try:
-            import html
-            import re
+            if ":" in cleaned:
+                parts = cleaned.split(":")
+                if len(parts) >= 2:
+                    s = float(parts[-1])
+                    m = float(parts[-2])
+                    if len(parts) > 2:
+                        m += float(parts[-3]) * 60.0
+                    return m * 60.0 + s
+                return None
+            return float(cleaned)
+        except Exception:
+            return None
+
+    def _format_time_parts(self, secs: float):
+        total_cs = int(max(secs, 0.0) * 100.0 + 0.5)
+        m = total_cs // 6000
+        rem = total_cs % 6000
+        return m, rem // 100, rem % 100
+
+    def _format_line_time(self, secs: float) -> str:
+        m, s, cs = self._format_time_parts(secs)
+        return f"[{m:02d}:{s:02d}.{cs:02d}]"
+
+    def _format_word_time(self, secs: float) -> str:
+        m, s, cs = self._format_time_parts(secs)
+        return f"<{m:02d}:{s:02d}.{cs:02d}>"
+
+    def _is_cjk(self, c: str) -> bool:
+        return (
+            '\u4e00' <= c <= '\u9fff'
+            or '\u3400' <= c <= '\u4dbf'
+            or '\u3040' <= c <= '\u30ff'
+            or '\uac00' <= c <= '\ud7af'
+        )
+
+    def _clamp_line_tokens_end(self, tokens: list, next_line_start: Optional[float]) -> float:
+        if not tokens:
+            return 0.0
+        if next_line_start is not None:
+            ns = next_line_start
+            max_end = max([0.0] + [t["end"] for t in tokens])
+            lex_starts = [t["start"] for t in tokens if t["start"] < ns - 0.04 and self._has_lexical_content(t["text"])]
+            if lex_starts:
+                last_start = max(lex_starts)
+            else:
+                any_starts = [t["start"] for t in tokens if t["start"] < ns - 0.04]
+                last_start = max(any_starts) if any_starts else None
+            if last_start is not None:
+                avail = ns - last_start
+                margin = max(0.03, min(0.08, avail * 0.12))
+                min_keep = max(0.04, min(0.12, avail * 0.50))
+                cap = min(ns - 0.03, max(last_start + min_keep, ns - margin))
+                if max_end > cap:
+                    for tok in tokens:
+                        if tok["start"] < cap and tok["end"] > cap:
+                            tok["end"] = cap
+                        elif tok["start"] >= cap and tok["start"] < ns - 0.04 and tok["end"] > ns - 0.04:
+                            tok["end"] = ns - 0.04
+        return max([0.0] + [t["end"] for t in tokens])
+
+    def _is_phrase_break_punct(self, c: str) -> bool:
+        return c in ",，、;；:：!！?？…—。"
+
+    def _is_strong_break_punct(self, c: str) -> bool:
+        return c in "。!！?？;；…—"
+
+    def _is_sustain_punct(self, c: str) -> bool:
+        return c in "…—~～!！?？"
+
+    def _phrase_break_strength(self, sep: str) -> float:
+        if not sep:
+            return 0.0
+        if any(self._is_strong_break_punct(c) for c in sep):
+            return 1.0
+        if any(c in ",，:：" for c in sep):
+            return 0.65
+        if "、" in sep:
+            return 0.40
+        if "\u3000" in sep or sum(1 for c in sep if c.isspace()) >= 2:
+            return 0.60
+        return 0.35
+
+    def _is_open_punct(self, c: str) -> bool:
+        return c in "(（[【《「『“‘‹«"
+
+    def _is_trail_punct(self, c: str) -> bool:
+        return c in ")）]】》」』”’›»,，.。、;；:：!！?？…—~～"
+
+    def _is_small_kana(self, c: str) -> bool:
+        return c in "ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮー"
+
+    def _is_kana(self, c: str) -> bool:
+        return '\u3040' <= c <= '\u30ff'
+
+    def _is_non_cjk_vowel(self, c: str) -> bool:
+        return c in "aeiouyáàâäãåāéèêëēíìîïīóòôöõøōúùûüūýÿæœаеёиоуыэюя"
+
+    def _has_lexical_content(self, text: str) -> bool:
+        return any(c.isalnum() or self._is_cjk(c) for c in text)
+
+    def _sanitize_orig_tokens(self, orig_tokens: list) -> list:
+        valid = []
+        fallback = []
+        for tok in orig_tokens:
+            if not tok["text"].strip() or tok["end"] < tok["start"]:
+                continue
+            cloned = dict(tok)
+            fallback.append(cloned)
+            if self._has_lexical_content(cloned["text"]):
+                valid.append(dict(cloned))
+            elif valid:
+                prev = valid[-1]
+                if prev["is_bg"] == cloned["is_bg"]:
+                    if cloned["has_space_after"] or any(c.isspace() for c in cloned["text"]):
+                        prev["has_space_after"] = True
+                    if cloned["has_break_punct_after"] or any(self._is_phrase_break_punct(c) or c == "." for c in cloned["text"]):
+                        prev["has_break_punct_after"] = True
+        return fallback if not valid else valid
+
+    def _is_cjk_light_particle(self, c: str) -> bool:
+        return c in "的地得了着过過们們之于於与與和或而"
+
+    def _is_cjk_enclitic(self, c: str) -> bool:
+        return c in "的地得了着过過们們吧呢吗嗎啊呀啦嘛呐吶呗唄罢罷"
+
+    def _is_cjk_modal_particle(self, c: str) -> bool:
+        return c in "啊呀哦噢喔哇呢吧嘛啦呐吶耶哈哼呜嗚哟喲哎唉"
+
+    def _is_cjk_clause_starter(self, c: str) -> bool:
+        return c in "我你您他她它这這那但可却卻就也还還又而因所如若当當在把被给給让讓向从從已正只都再别別不没沒总總像想要会會能愿願"
+
+    def _is_en_function_word(self, word: str) -> bool:
+        start = 0
+        end = len(word)
+        while start < end and not ((word[start].isascii() and word[start].isalpha()) or word[start] == "'"):
+            start += 1
+        while end > start and not ((word[end - 1].isascii() and word[end - 1].isalpha()) or word[end - 1] == "'"):
+            end -= 1
+        lower = word[start:end].lower()
+        return lower in {
+            "a", "an", "the", "to", "of", "in", "on", "at", "for", "by", "with",
+            "and", "or", "but", "is", "am", "are", "was", "were", "be", "been",
+            "it", "its", "as", "so", "if", "my", "your", "his", "her", "our",
+            "their", "that", "this", "from", "into", "than", "then", "do", "does", "did"
+        }
+
+    def _collapse_ascii_runs(self, s: str) -> str:
+        out = []
+        prev = ""
+        for c in s:
+            if c.isascii() and c.isalpha():
+                lc = c.lower()
+                if lc != prev:
+                    out.append(lc)
+                    prev = lc
+        return "".join(out)
+
+    def _vocalization_class(self, text: str) -> Optional[int]:
+        start = 0
+        end = len(text)
+        while start < end and not (text[start].isalnum() or self._is_cjk(text[start])):
+            start += 1
+        while end > start and not (text[end - 1].isalnum() or self._is_cjk(text[end - 1])):
+            end -= 1
+        trimmed = text[start:end]
+        if not trimmed:
+            return None
+        if len(trimmed) == 1:
+            c = trimmed[0]
+            if c in "哦噢喔哇":
+                return 1
+            if c in "啊哈":
+                return 2
+            if c == "耶":
+                return 3
+            if c in "嘿喂":
+                return 4
+            if c == "嗯":
+                return 5
+            if c in "啦呐吶哒噠":
+                return 6
+            if c in "呜嗚":
+                return 7
+            return None
+        if not trimmed.isascii():
+            return None
+        raw_lower = trimmed.lower()
+        collapsed = self._collapse_ascii_runs(raw_lower)
+        if collapsed in ("oh", "woah", "whoa", "wo") or (collapsed == "o" and len(raw_lower) >= 2):
+            return 1
+        if collapsed in ("ah", "ha", "hah") or (collapsed == "a" and len(raw_lower) >= 2):
+            return 2
+        if collapsed in ("yeah", "yea", "ya", "ye"):
+            return 3
+        if collapsed in ("hey", "ay", "eh"):
+            return 4
+        if collapsed in ("m", "hm", "uh", "um"):
+            return 5
+        if collapsed in ("la", "na", "da"):
+            return 6
+        if collapsed in ("wu", "hu"):
+            return 7
+        return None
+
+    def _normalize_anchor_key(self, text: str) -> str:
+        key = "".join(c.lower() for c in text if c.isascii() and c.isalnum())
+        if len(key) < 2 or self._is_en_function_word(key):
+            return ""
+        return key
+
+    def _lexical_pair_match(self, unit_body: str, tok_text: str) -> int:
+        u_key = self._normalize_anchor_key(unit_body)
+        if u_key and u_key == self._normalize_anchor_key(tok_text):
+            return 2
+        u_voc = self._vocalization_class(unit_body)
+        if u_voc is not None and self._vocalization_class(tok_text) == u_voc:
+            return 1
+        return 0
+
+    def _has_stretched_vowel(self, text: str) -> bool:
+        if any(c in "…~～" for c in text):
+            return True
+        prev = ""
+        run = 0
+        for c in text:
+            if c.isascii() and c.isalpha():
+                lc = c.lower()
+                if lc == prev:
+                    run += 1
+                    if run >= 3:
+                        return True
+                else:
+                    prev = lc
+                    run = 1
+            else:
+                prev = ""
+                run = 0
+        return False
+
+    def _find_tag_close(self, text: str, start: int) -> Optional[int]:
+        i = start
+        quote = ""
+        n = len(text)
+        while i < n:
+            ch = text[i]
+            if quote:
+                if ch == quote:
+                    quote = ""
+            elif ch in ('"', "'"):
+                quote = ch
+            elif ch == ">":
+                return i
+            i += 1
+        return None
+
+    def _has_ttm_role(self, attrs: str, role: str) -> bool:
+        lower = attrs.lower()
+        return f'ttm:role="{role}"' in lower or f"ttm:role='{role}'" in lower
+
+    def _has_outer_parens(self, text: str) -> bool:
+        trimmed = text.strip()
+        if len(trimmed) < 2:
+            return False
+        open_ch = trimmed[0]
+        if open_ch == "(":
+            close_ch = ")"
+        elif open_ch == "（":
+            close_ch = "）"
+        else:
+            return False
+        if trimmed[-1] != close_ch:
+            return False
+        depth = 0
+        for idx, ch in enumerate(trimmed):
+            if ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return idx == len(trimmed) - 1
+        return False
+
+    def _ensure_bg_parens(self, text: str) -> str:
+        trimmed = text.strip()
+        if not trimmed or self._has_outer_parens(trimmed):
+            return trimmed
+        return f"({trimmed})"
+
+    def _insert_cp_in_leading_paren(self, text: str) -> str:
+        trimmed = text.lstrip()
+        if not trimmed:
+            return text
+        leading_ws = text[:len(text) - len(trimmed)]
+        first = trimmed[0]
+        if first in ("(", "（"):
+            rest = trimmed[1:].lstrip()
+            if rest.startswith("CP：") or rest.startswith("CP:"):
+                return text
+            return f"{leading_ws}{first}CP：{rest}"
+        if trimmed.startswith("CP：") or trimmed.startswith("CP:"):
+            return text
+        return f"{leading_ws}CP：{trimmed}"
+
+    def _format_bg_cp(self, text: str) -> str:
+        return self._insert_cp_in_leading_paren(self._ensure_bg_parens(text))
+
+    def _decode_plain_xml(self, xml: str) -> str:
+        stripped = re.sub(r'<[^>]+>', '', xml)
+        decoded = html.unescape(stripped)
+        return re.sub(r' +', ' ', decoded).strip()
+
+    def _split_role_spans(self, xml: str, role: str):
+        n = len(xml)
+        i = 0
+        main_out = []
+        extracted = []
+        first_role_before_main = False
+        seen_main_text = False
+        cursor = 0
+
+        depth = 0
+        capture_depth = None
+        capture_outer_start = 0
+        capture_inner_start = 0
+
+        while i < n:
+            if xml[i] == "<":
+                if (
+                    i + 5 <= n
+                    and xml[i + 1:i + 5].lower() == "span"
+                    and (i + 5 == n or xml[i + 5].isspace() or xml[i + 5] in (">", "/"))
+                ):
+                    gt = self._find_tag_close(xml, i + 5)
+                    if gt is not None:
+                        self_closing = gt > i + 5 and xml[gt - 1] == "/"
+                        if not self_closing:
+                            depth += 1
+                            if capture_depth is None and self._has_ttm_role(xml[i + 5:gt], role):
+                                before_chunk = xml[cursor:i]
+                                if re.sub(r'<[^>]+>', '', before_chunk).strip():
+                                    seen_main_text = True
+                                if not extracted and not seen_main_text:
+                                    first_role_before_main = True
+                                main_out.append(before_chunk)
+                                capture_depth = depth
+                                capture_outer_start = i
+                                capture_inner_start = gt + 1
+                        i = gt + 1
+                        continue
+                elif (
+                    i + 6 <= n
+                    and xml[i + 1:i + 6].lower() == "/span"
+                    and (i + 6 == n or xml[i + 6].isspace() or xml[i + 6] == ">")
+                ):
+                    gt = self._find_tag_close(xml, i + 6)
+                    if gt is not None:
+                        if capture_depth is not None and depth == capture_depth:
+                            extracted.append(xml[capture_inner_start:i])
+                            cursor = gt + 1
+                            capture_depth = None
+                        if depth > 0:
+                            depth -= 1
+                        i = gt + 1
+                        continue
+            i += 1
+
+        if capture_depth is not None:
+            main_out.append(xml[capture_outer_start:])
+        elif cursor < n:
+            main_out.append(xml[cursor:])
+
+        return "".join(main_out), extracted, first_role_before_main
+
+    def _split_paren_bg(self, text: str, bg_first: bool):
+        trimmed = text.strip()
+        if len(trimmed) < 3:
+            return None
+        if not bg_first:
+            last = trimmed[-1]
+            if last == ")":
+                open_ch = "("
+            elif last == "）":
+                open_ch = "（"
+            else:
+                return None
+            depth = 0
+            open_idx = None
+            for idx in range(len(trimmed) - 1, -1, -1):
+                ch = trimmed[idx]
+                if ch == last:
+                    depth += 1
+                elif ch == open_ch:
+                    depth -= 1
+                    if depth == 0:
+                        open_idx = idx
+                        break
+            if open_idx is None or open_idx == 0 or open_idx + 2 > len(trimmed) - 1:
+                return None
+            main_part = trimmed[:open_idx].strip()
+            bg_part = trimmed[open_idx:].strip()
+            if main_part and bg_part:
+                return main_part, bg_part
+        else:
+            first = trimmed[0]
+            if first == "(":
+                close_ch = ")"
+            elif first == "（":
+                close_ch = "）"
+            else:
+                return None
+            depth = 0
+            close_idx = None
+            for idx, ch in enumerate(trimmed):
+                if ch == first:
+                    depth += 1
+                elif ch == close_ch:
+                    depth -= 1
+                    if depth == 0:
+                        close_idx = idx
+                        break
+            if close_idx is None or close_idx <= 1 or close_idx + 1 >= len(trimmed):
+                return None
+            bg_part = trimmed[:close_idx + 1].strip()
+            main_part = trimmed[close_idx + 1:].strip()
+            if main_part and bg_part:
+                return main_part, bg_part
+        return None
+
+    def _extract_ttml_line(self, xml_content: str, mark_bg_prefix: bool = False, offset_sec: float = 0.0, next_line_start: Optional[float] = None):
+        if not xml_content:
+            return "", []
+
+        n = len(xml_content)
+        i = 0
+        stack = []
+        leaf_spans = []
+        bg_group_counter = 0
+
+        while i < n:
+            if xml_content[i] == "<":
+                if (
+                    i + 5 <= n
+                    and xml_content[i + 1:i + 5].lower() == "span"
+                    and (i + 5 == n or xml_content[i + 5].isspace() or xml_content[i + 5] in (">", "/"))
+                ):
+                    gt = self._find_tag_close(xml_content, i + 5)
+                    if gt is not None:
+                        self_closing = gt > i + 5 and xml_content[gt - 1] == "/"
+                        if not self_closing:
+                            attrs = xml_content[i + 5:gt]
+                            b_match = re.search(r'(?i)begin="([^"]+)"', attrs)
+                            e_match = re.search(r'(?i)end="([^"]+)"', attrs)
+                            b_sec = self._parse_time_seconds(b_match.group(1)) if b_match else None
+                            e_sec = self._parse_time_seconds(e_match.group(1)) if e_match else None
+                            begin = max(b_sec + offset_sec, 0.0) if b_sec is not None else None
+                            end = max(e_sec + offset_sec, 0.0) if e_sec is not None else None
+                            parent_bg_group = stack[-1]["bg_group"] if stack else 0
+                            is_this_bg = self._has_ttm_role(attrs, "x-bg")
+                            if is_this_bg and parent_bg_group == 0:
+                                bg_group_counter += 1
+                                bg_group = bg_group_counter
+                            else:
+                                bg_group = parent_bg_group
+                            stack.append({
+                                "tag_start": i,
+                                "content_start": gt + 1,
+                                "begin": begin,
+                                "end": end,
+                                "has_timed_child": False,
+                                "is_bg": bg_group > 0,
+                                "bg_group": bg_group
+                            })
+                        i = gt + 1
+                        continue
+                elif (
+                    i + 6 <= n
+                    and xml_content[i + 1:i + 6].lower() == "/span"
+                    and (i + 6 == n or xml_content[i + 6].isspace() or xml_content[i + 6] == ">")
+                ):
+                    gt = self._find_tag_close(xml_content, i + 6)
+                    if gt is not None:
+                        if stack:
+                            frame = stack.pop()
+                            if frame["begin"] is not None and frame["end"] is not None:
+                                if not frame["has_timed_child"]:
+                                    if stack:
+                                        stack[-1]["has_timed_child"] = True
+                                    leaf_spans.append({
+                                        "start": frame["tag_start"],
+                                        "end": gt + 1,
+                                        "inner_start": frame["content_start"],
+                                        "inner_end": i,
+                                        "begin_sec": frame["begin"],
+                                        "end_sec": frame["end"],
+                                        "is_bg": frame["is_bg"],
+                                        "bg_group": frame["bg_group"]
+                                    })
+                                elif stack:
+                                    stack[-1]["has_timed_child"] = True
+                            elif frame["has_timed_child"] and stack:
+                                stack[-1]["has_timed_child"] = True
+                        i = gt + 1
+                        continue
+            i += 1
+
+        if not leaf_spans:
+            if mark_bg_prefix:
+                main_xml, bg_xmls, bg_first = self._split_role_spans(xml_content, "x-bg")
+                if bg_xmls:
+                    main_plain = self._decode_plain_xml(main_xml)
+                    bg_parts = [
+                        self._format_bg_cp(s)
+                        for s in (self._decode_plain_xml(b) for b in bg_xmls)
+                        if s
+                    ]
+                    bg_plain = " ".join(bg_parts)
+                    if not main_plain:
+                        combined = bg_plain
+                    elif not bg_plain:
+                        combined = main_plain
+                    elif bg_first:
+                        combined = f"{bg_plain} {main_plain}"
+                    else:
+                        combined = f"{main_plain} {bg_plain}"
+                    return combined, []
+            return self._decode_plain_xml(xml_content), []
+
+        leaf_spans.sort(key=lambda s: s["start"])
+
+        bg_bounds = {}
+        if mark_bg_prefix:
+            for idx, span in enumerate(leaf_spans):
+                if span["is_bg"]:
+                    inner_plain = re.sub(r'<[^>]+>', '', xml_content[span["inner_start"]:span["inner_end"]])
+                    inner_decoded = html.unescape(inner_plain)
+                    if inner_decoded.strip():
+                        grp = span["bg_group"]
+                        if grp in bg_bounds:
+                            bg_bounds[grp][1] = idx
+                        else:
+                            bg_bounds[grp] = [idx, idx]
+
+        out = ""
+        tokens = []
+        cursor = 0
+
+        for idx, span in enumerate(leaf_spans):
+            if span["start"] > cursor:
+                gap_plain = re.sub(r'<[^>]+>', '', xml_content[cursor:span["start"]])
+                gap_decoded = html.unescape(gap_plain)
+                if tokens:
+                    if any(c.isspace() for c in gap_decoded):
+                        tokens[-1]["has_space_after"] = True
+                    if any(self._is_phrase_break_punct(c) or c == "." for c in gap_decoded):
+                        tokens[-1]["has_break_punct_after"] = True
+                out += gap_decoded
+
+            inner_plain = re.sub(r'<[^>]+>', '', xml_content[span["inner_start"]:span["inner_end"]])
+            inner_decoded = html.unescape(inner_plain)
+            if tokens and inner_decoded and inner_decoded[0].isspace():
+                tokens[-1]["has_space_after"] = True
+
+            display_text = inner_decoded
+            if mark_bg_prefix and span["is_bg"]:
+                bounds = bg_bounds.get(span["bg_group"])
+                if bounds:
+                    first_idx, last_idx = bounds
+                    if idx == first_idx:
+                        if out.endswith("("):
+                            out = out[:-1]
+                            display_text = self._insert_cp_in_leading_paren("(" + display_text.lstrip())
+                        elif out.endswith("（"):
+                            out = out[:-1]
+                            display_text = self._insert_cp_in_leading_paren("（" + display_text.lstrip())
+                        elif out.rstrip().endswith("(") or out.rstrip().endswith("（"):
+                            display_text = self._insert_cp_in_leading_paren(display_text)
+                        elif display_text.lstrip().startswith("(") or display_text.lstrip().startswith("（"):
+                            display_text = self._insert_cp_in_leading_paren(display_text)
+                        else:
+                            trimmed = display_text.lstrip()
+                            lead_len = len(display_text) - len(trimmed)
+                            prefixed = self._insert_cp_in_leading_paren(trimmed)
+                            display_text = f"{display_text[:lead_len]}({prefixed}"
+                    if idx == last_idx:
+                        close_in_self = display_text.rstrip().endswith(")") or display_text.rstrip().endswith("）")
+                        next_slice_end = leaf_spans[idx + 1]["start"] if idx + 1 < len(leaf_spans) else n
+                        after_plain = re.sub(r'<[^>]+>', '', xml_content[span["end"]:next_slice_end])
+                        after_decoded = html.unescape(after_plain)
+                        close_in_after = after_decoded.lstrip().startswith(")") or after_decoded.lstrip().startswith("）")
+                        if not close_in_self and not close_in_after:
+                            trimmed_end = display_text.rstrip()
+                            trail = display_text[len(trimmed_end):]
+                            display_text = f"{trimmed_end}){trail}"
+
+            out += self._format_word_time(span["begin_sec"])
+            out += display_text
+            has_space_after = bool(inner_decoded) and inner_decoded[-1].isspace()
+            trimmed_inner = inner_decoded.rstrip()
+            has_break_punct_after = bool(trimmed_inner) and (self._is_phrase_break_punct(trimmed_inner[-1]) or trimmed_inner[-1] == ".")
+            tokens.append({
+                "start": span["begin_sec"],
+                "end": span["end_sec"],
+                "text": inner_decoded,
+                "is_bg": span["is_bg"],
+                "has_space_after": has_space_after,
+                "has_break_punct_after": has_break_punct_after
+            })
+            cursor = span["end"]
+
+        if cursor < n:
+            tail_plain = re.sub(r'<[^>]+>', '', xml_content[cursor:])
+            tail_decoded = html.unescape(tail_plain)
+            if tokens:
+                if any(c.isspace() for c in tail_decoded):
+                    tokens[-1]["has_space_after"] = True
+                if any(self._is_phrase_break_punct(c) or c == "." for c in tail_decoded):
+                    tokens[-1]["has_break_punct_after"] = True
+            out += tail_decoded
+
+        collapsed = re.sub(r' +', ' ', out).strip()
+        if tokens:
+            max_end_sec = self._clamp_line_tokens_end(tokens, next_line_start)
+            final_text = f"{collapsed}{self._format_word_time(max_end_sec)}"
+        else:
+            final_text = collapsed
+        return final_text, tokens
+
+    def _split_translation_phrases(self, text: str):
+        has_cjk = any(self._is_cjk(c) for c in text)
+        phrases = []
+        body = ""
+        i = 0
+        n = len(text)
+
+        while i < n:
+            c = text[i]
+            is_cjk_space_break = False
+            if has_cjk and c.isspace():
+                if c == "\u3000":
+                    is_cjk_space_break = True
+                else:
+                    sp_end = i
+                    while sp_end < n and text[sp_end].isspace():
+                        sp_end += 1
+                    sp_len = sp_end - i
+                    prev_non_ws = next((ch for ch in reversed(body) if not ch.isspace()), "")
+                    prev_cjk = self._is_cjk(prev_non_ws) if prev_non_ws else False
+                    next_cjk = self._is_cjk(text[sp_end]) if sp_end < n else False
+                    is_cjk_space_break = sp_len >= 2 or (prev_cjk and next_cjk)
+
+            if self._is_phrase_break_punct(c) or is_cjk_space_break:
+                sep = ""
+                while i < n and (self._is_phrase_break_punct(text[i]) or text[i].isspace()):
+                    sep += text[i]
+                    i += 1
+                if body.strip():
+                    phrases.append([body, sep])
+                    body = ""
+                else:
+                    body += sep
+            else:
+                body += c
+                i += 1
+
+        if body:
+            if not body.strip() and phrases:
+                phrases[-1][1] += body
+            else:
+                phrases.append([body, ""])
+
+        return phrases
+
+    def _estimate_latin_syllables(self, word: str) -> float:
+        syllables = 0
+        prev_vowel = False
+        letter_count = 0
+        digit_count = 0
+        last_char = ""
+        for c in word:
+            if c.isalpha() and not self._is_cjk(c):
+                lower_c = c.lower()
+                lc = lower_c[0] if lower_c else c
+                is_v = self._is_non_cjk_vowel(lc)
+                if is_v and not prev_vowel:
+                    syllables += 1
+                prev_vowel = is_v
+                letter_count += 1
+                last_char = lc
+            elif c.isascii() and c.isdigit():
+                digit_count += 1
+                prev_vowel = False
+            elif c not in ("'", "-", "’"):
+                prev_vowel = False
+        if last_char == "e" and syllables > 1 and letter_count > 2:
+            syllables -= 1
+        if syllables == 0 and letter_count > 0:
+            syllables = 1
+        return float(syllables) + float(digit_count) * 0.85
+
+    def _token_weight(self, text: str) -> float:
+        cjk_w = 0.0
+        cjk_count = 0
+        alnum_count = 0
+        for c in text:
+            if self._is_cjk(c):
+                cjk_count += 1
+                if self._is_small_kana(c):
+                    cjk_w += 0.38
+                elif self._is_kana(c) or self._is_cjk_light_particle(c):
+                    cjk_w += 0.72
+                else:
+                    cjk_w += 1.0
+            elif c.isalnum():
+                alnum_count += 1
+        if alnum_count > 0:
+            syl = self._estimate_latin_syllables(text)
+            root_w = max(math.sqrt(alnum_count), 1.0)
+            base = (0.65 * syl + 0.35 * root_w) if syl > 0.0 else root_w
+            latin_w = base * 0.72 if self._is_en_function_word(text) else base
+        else:
+            latin_w = 0.0
+        if cjk_count > 0:
+            return cjk_w + latin_w
+        if latin_w > 0.0:
+            return latin_w
+        return 1.0
+
+    def _tokenize_translation_units(self, text: str) -> list:
+        units = []
+        prefix = ""
+        prev_ended_with_boundary = False
+        i = 0
+        n = len(text)
+
+        while i < n:
+            c = text[i]
+            if self._is_open_punct(c):
+                prefix += c
+                i += 1
+            elif self._is_cjk(c):
+                unit = prefix + c
+                prefix = ""
+                i += 1
+                trail = ""
+                while i < n and (self._is_trail_punct(text[i]) or text[i].isspace()):
+                    unit += text[i]
+                    trail += text[i]
+                    i += 1
+                has_more_lexical = any(ch.isalnum() or self._is_cjk(ch) for ch in text[i:])
+                has_sustain = any(self._is_sustain_punct(ch) for ch in trail)
+                has_strong_break = has_more_lexical and any(self._is_strong_break_punct(ch) for ch in trail)
+                has_any_break = has_more_lexical and any(self._is_phrase_break_punct(ch) for ch in trail)
+                if self._is_small_kana(c) and not has_any_break:
+                    w = 0.38
+                elif (self._is_kana(c) or self._is_cjk_light_particle(c)) and not has_any_break:
+                    w = 0.72
+                else:
+                    w = 1.0
+                if has_strong_break:
+                    w += 0.35
+                elif has_any_break:
+                    w += 0.20
+                affinity = 1.0 if prev_ended_with_boundary else 0.0
+                if self._is_small_kana(c):
+                    affinity -= 0.95
+                elif self._is_cjk_enclitic(c):
+                    affinity -= 0.85
+                elif self._is_cjk_clause_starter(c):
+                    affinity += 0.45
+                body = c
+                is_interj = self._vocalization_class(body) is not None
+                prev_ended_with_boundary = any(ch.isspace() or self._is_trail_punct(ch) for ch in trail)
+                units.append({
+                    "text": unit,
+                    "body": body,
+                    "weight": w,
+                    "break_before_affinity": affinity,
+                    "has_sustain_punct": has_sustain,
+                    "is_modal_tail": self._is_cjk_modal_particle(c),
+                    "is_interjection": is_interj
+                })
+            elif (
+                c.isalnum()
+                or c in ("'", "-")
+                or (c == "’" and i + 1 < n and text[i + 1].isalpha() and not self._is_cjk(text[i + 1]))
+            ):
+                unit = prefix
+                prefix = ""
+                word_body = ""
+                while i < n and (
+                    (not self._is_cjk(text[i]) and text[i].isalnum())
+                    or text[i] in ("'", "-")
+                    or (text[i] == "’" and i + 1 < n and text[i + 1].isalpha() and not self._is_cjk(text[i + 1]))
+                ):
+                    unit += text[i]
+                    word_body += text[i]
+                    i += 1
+                trail = ""
+                while i < n and (self._is_trail_punct(text[i]) or text[i].isspace()):
+                    unit += text[i]
+                    trail += text[i]
+                    i += 1
+                has_more_lexical = any(ch.isalnum() or self._is_cjk(ch) for ch in text[i:])
+                has_sustain = any(self._is_sustain_punct(ch) for ch in trail) or self._has_stretched_vowel(word_body)
+                has_strong_break = has_more_lexical and any(self._is_strong_break_punct(ch) for ch in trail)
+                has_any_break = has_more_lexical and any(self._is_phrase_break_punct(ch) for ch in trail)
+                w = self._token_weight(word_body)
+                if has_strong_break:
+                    w += 0.35
+                elif has_any_break:
+                    w += 0.20
+                affinity = 0.90 if prev_ended_with_boundary else 0.0
+                is_interj = self._vocalization_class(word_body) is not None
+                prev_ended_with_boundary = any(ch.isspace() or self._is_trail_punct(ch) for ch in trail)
+                units.append({
+                    "text": unit,
+                    "body": word_body,
+                    "weight": w,
+                    "break_before_affinity": affinity,
+                    "has_sustain_punct": has_sustain,
+                    "is_modal_tail": is_interj,
+                    "is_interjection": is_interj
+                })
+            else:
+                if units:
+                    units[-1]["text"] += c
+                    if self._is_sustain_punct(c):
+                        units[-1]["has_sustain_punct"] = True
+                else:
+                    prefix += c
+                i += 1
+
+        if prefix:
+            if units:
+                units[-1]["text"] += prefix
+            else:
+                units.append({
+                    "text": prefix,
+                    "body": "",
+                    "weight": 1.0,
+                    "break_before_affinity": 0.0,
+                    "has_sustain_punct": False,
+                    "is_modal_tail": False,
+                    "is_interjection": False
+                })
+
+        if len(units) >= 2:
+            first = units[0]
+            if first["is_interjection"] and any(self._is_phrase_break_punct(ch) or ch.isspace() for ch in first["text"]):
+                first["weight"] *= 1.15
+            last = units[-1]
+            if last["is_modal_tail"]:
+                last["weight"] = max(last["weight"] * 1.28, 1.15)
+            elif len(last["body"]) == 1 and self._is_cjk_light_particle(last["body"][0]):
+                last["weight"] = max(last["weight"], 0.90)
+            if last["has_sustain_punct"]:
+                last["weight"] *= 1.18
+
+        return units
+
+    def _is_intra_latin_join(self, cur: dict, nxt: dict) -> bool:
+        if cur["has_space_after"] or cur["has_break_punct_after"]:
+            return False
+        if (nxt["start"] - cur["end"]) >= 0.15:
+            return False
+        if any(self._is_cjk(c) for c in cur["text"]) or any(self._is_cjk(c) for c in nxt["text"]):
+            return False
+        return any(c.isalnum() for c in cur["text"]) and any(c.isalnum() for c in nxt["text"])
+
+    def _soft_melisma_dur(self, dur: float) -> float:
+        d = max(dur, 0.02)
+        if d <= 0.85:
+            return d ** 0.55
+        return (0.85 ** 0.55) + math.log(1.0 + (d - 0.85)) * 0.28
+
+    def _compute_token_weights(self, tokens: list) -> list:
+        n = len(tokens)
+        if n == 0:
+            return []
+
+        text_weights = [0.0] * n
+        i = 0
+        while i < n:
+            j = i + 1
+            while j < n and self._is_intra_latin_join(tokens[j - 1], tokens[j]):
+                j += 1
+            if j == i + 1:
+                text_weights[i] = self._token_weight(tokens[i]["text"])
+            else:
+                combined = "".join(tok["text"].strip() for tok in tokens[i:j])
+                group_durs = [max(self._soft_melisma_dur(tok["end"] - tok["start"]), 0.04) for tok in tokens[i:j]]
+                word_w = self._token_weight(combined)
+                sum_d = max(sum(group_durs), 1e-9)
+                for offset, d in enumerate(group_durs):
+                    text_weights[i + offset] = word_w * (d / sum_d)
+            i = j
+
+        damped_durs = []
+        for t in tokens:
+            base = self._soft_melisma_dur(t["end"] - t["start"])
+            damped_durs.append(base * 0.92 if self._has_stretched_vowel(t["text"]) else base)
+
+        sum_tw = max(sum(text_weights), 1e-9)
+        sum_dd = max(sum(damped_durs), 1e-9)
+
+        return [
+            max(0.46 * (text_weights[idx] / sum_tw) + 0.54 * (damped_durs[idx] / sum_dd), 1e-6)
+            for idx in range(n)
+        ]
+
+    def _boundary_split_score(self, tokens: list, idx: int, sep_strength: float) -> float:
+        cur = tokens[idx]
+        nxt = tokens[idx + 1]
+        if self._is_intra_latin_join(cur, nxt):
+            return -1.5
+        gap = max(nxt["start"] - cur["end"], 0.0)
+        if cur["has_break_punct_after"]:
+            trimmed_cur = cur["text"].rstrip()
+            strong = bool(trimmed_cur) and self._is_strong_break_punct(trimmed_cur[-1])
+            punct_str = 0.14 if strong else 0.09
+        else:
+            punct_str = 0.0
+        gap_str = min((gap - 0.04) * 0.30, 0.18) if gap >= 0.06 else 0.0
+        orig_strength = min(punct_str + gap_str, 0.24)
+        bonus = orig_strength * (0.55 + 0.45 * sep_strength)
+        if sep_strength >= 0.85 and (gap >= 0.22 or punct_str >= 0.14):
+            bonus += 0.04
+        elif sep_strength >= 0.85 and gap < 0.03 and not cur["has_break_punct_after"]:
+            bonus -= 0.04
+        return bonus
+
+    def _dp_split_phrases(self, phrases: list, tokens: list, weights: list):
+        m = len(phrases)
+        n = len(tokens)
+        if m <= 1 or n < m or n > 128:
+            return None
+
+        phrase_weights = []
+        phrase_first_bodies = []
+        phrase_last_bodies = []
+        for b, s in phrases:
+            units = self._tokenize_translation_units(b)
+            if any(self._is_sustain_punct(c) for c in s):
+                has_multi = len(units) >= 2
+                if units and not units[-1]["has_sustain_punct"]:
+                    units[-1]["has_sustain_punct"] = True
+                    if has_multi:
+                        units[-1]["weight"] *= 1.18
+            phrase_weights.append(max(sum(u["weight"] for u in units), 1.0))
+            phrase_first_bodies.append(units[0]["body"] if units else "")
+            phrase_last_bodies.append(units[-1]["body"] if units else "")
+
+        sep_strengths = [self._phrase_break_strength(s) for _, s in phrases]
+        total_pw = max(sum(phrase_weights), 1e-9)
+        phrase_frac = []
+        prefix_pf = [0.0]
+        acc_p = 0.0
+        for w in phrase_weights:
+            f = w / total_pw
+            phrase_frac.append(f)
+            acc_p += f
+            prefix_pf.append(acc_p)
+
+        total_tw = max(sum(weights), 1e-9)
+        prefix_tw = [0.0]
+        acc_t = 0.0
+        for w in weights:
+            acc_t += w / total_tw
+            prefix_tw.append(acc_t)
+
+        inf = math.inf
+        dp = [[inf] * (n + 1) for _ in range(m + 1)]
+        parent = [[0] * (n + 1) for _ in range(m + 1)]
+        dp[0][0] = 0.0
+
+        for seg in range(1, m + 1):
+            min_end = seg
+            max_end = n - (m - seg)
+            target_seg_f = phrase_frac[seg - 1]
+            target_cum_f = prefix_pf[seg]
+            seg_sep_str = sep_strengths[seg - 1]
+            for end in range(min_end, max_end + 1):
+                min_prev = seg - 1
+                max_prev = end - 1
+                split_term = -self._boundary_split_score(tokens, end - 1, seg_sep_str) if seg < m else 0.0
+                cum_err = ((prefix_tw[end] - target_cum_f) ** 2) * 2.5
+                end_lex_kind = self._lexical_pair_match(phrase_last_bodies[seg - 1], tokens[end - 1]["text"])
+                end_lex = 0.10 if end_lex_kind == 2 else (0.06 if end_lex_kind == 1 else 0.0)
+                for prev in range(min_prev, max_prev + 1):
+                    prev_cost = dp[seg - 1][prev]
+                    if not math.isfinite(prev_cost):
+                        continue
+                    start_lex_kind = self._lexical_pair_match(phrase_first_bodies[seg - 1], tokens[prev]["text"])
+                    start_lex = 0.10 if start_lex_kind == 2 else (0.06 if start_lex_kind == 1 else 0.0)
+                    seg_f = max(prefix_tw[end] - prefix_tw[prev], 1e-4)
+                    seg_err = ((seg_f - target_seg_f) ** 2) * 4.5
+                    ratio_err = (math.log(seg_f / max(target_seg_f, 1e-4)) ** 2) * 0.12
+                    cost = prev_cost + seg_err + cum_err + ratio_err + split_term - start_lex - end_lex
+                    if cost < dp[seg][end]:
+                        dp[seg][end] = cost
+                        parent[seg][end] = prev
+
+        if not math.isfinite(dp[m][n]):
+            return None
+
+        ends = [0] * m
+        cur = n
+        for seg in range(m, 0, -1):
+            ends[seg - 1] = cur
+            cur = parent[seg][cur]
+        return ends
+
+    def _find_internal_anchors(self, units: list, chunk: list, chunk_weights: list) -> list:
+        u_len = len(units)
+        k_len = len(chunk)
+        if u_len < 2 or k_len < 2:
+            return []
+
+        total_u = max(sum(u["weight"] for u in units), 1e-9)
+        unit_pref = [0.0]
+        acc_u = 0.0
+        for u in units:
+            acc_u += u["weight"]
+            unit_pref.append(acc_u / total_u)
+
+        total_w = max(sum(chunk_weights), 1e-9)
+        tok_pref = [0.0]
+        acc_w = 0.0
+        for w in chunk_weights:
+            acc_w += w
+            tok_pref.append(acc_w / total_w)
+
+        candidates = []
+
+        head_match = self._lexical_pair_match(units[0]["body"], chunk[0]["text"])
+        if head_match > 0:
+            head_gap = max(chunk[1]["start"] - chunk[0]["end"], 0.0)
+            candidates.append({
+                "unit_idx": 1,
+                "tok_idx": 1,
+                "is_pause_boundary": head_gap >= 0.12 or chunk[0]["has_break_punct_after"],
+                "priority": 4 if head_match == 2 else 3,
+                "cost": abs(unit_pref[1] - tok_pref[1])
+            })
+
+        tail_match = self._lexical_pair_match(units[u_len - 1]["body"], chunk[k_len - 1]["text"])
+        if tail_match > 0:
+            tail_gap = max(chunk[k_len - 1]["start"] - chunk[k_len - 2]["end"], 0.0)
+            candidates.append({
+                "unit_idx": u_len - 1,
+                "tok_idx": k_len - 1,
+                "is_pause_boundary": tail_gap >= 0.12 or chunk[k_len - 2]["has_break_punct_after"],
+                "priority": 4 if tail_match == 2 else 3,
+                "cost": abs(unit_pref[u_len - 1] - tok_pref[k_len - 1])
+            })
+
+        for k in range(k_len - 1):
+            if self._is_intra_latin_join(chunk[k], chunk[k + 1]):
+                continue
+            gap = chunk[k + 1]["start"] - chunk[k]["end"]
+            is_punct_pause = gap >= 0.14 and chunk[k]["has_break_punct_after"]
+            is_pause = gap >= 0.26 or is_punct_pause
+            if not is_pause:
+                continue
+            p_gap = tok_pref[k + 1]
+            best_u = None
+            for u_idx in range(1, u_len):
+                if units[u_idx]["break_before_affinity"] < -0.2 and gap < 0.45:
+                    continue
+                dist = abs(unit_pref[u_idx] - p_gap)
+                u_frac = units[u_idx]["weight"] / total_u
+                radius = min(max(u_frac * 0.55, 0.05), 0.13)
+                if dist <= radius:
+                    score = dist - units[u_idx]["break_before_affinity"] * 0.035
+                    if best_u is None or score < best_u[1]:
+                        best_u = (u_idx, score)
+            if best_u is not None:
+                candidates.append({
+                    "unit_idx": best_u[0],
+                    "tok_idx": k + 1,
+                    "is_pause_boundary": True,
+                    "priority": 2 if is_punct_pause else 1,
+                    "cost": best_u[1]
+                })
+
+        for u_idx in range(1, u_len):
+            best_k = None
+            for k in range(1, k_len):
+                m_kind = self._lexical_pair_match(units[u_idx]["body"], chunk[k]["text"])
+                if m_kind == 0:
+                    continue
+                dist = abs(unit_pref[u_idx] - tok_pref[k])
+                if dist <= 0.25:
+                    adjusted = dist if m_kind == 2 else dist + 0.04
+                    if best_k is None or adjusted < best_k[2]:
+                        best_k = (k, m_kind, adjusted)
+            if best_k is not None:
+                candidates.append({
+                    "unit_idx": u_idx,
+                    "tok_idx": best_k[0],
+                    "is_pause_boundary": False,
+                    "priority": 4 if best_k[1] == 2 else 3,
+                    "cost": best_k[2]
+                })
+
+        candidates.sort(key=lambda a: (-a["priority"], a["cost"], a["unit_idx"]))
+
+        anchors = []
+        for cand in candidates:
+            pos = 0
+            while pos < len(anchors) and anchors[pos]["unit_idx"] < cand["unit_idx"]:
+                pos += 1
+            if pos > 0:
+                prev_u = anchors[pos - 1]["unit_idx"]
+                prev_t = anchors[pos - 1]["tok_idx"]
+            else:
+                prev_u, prev_t = 0, 0
+            if pos < len(anchors):
+                next_u = anchors[pos]["unit_idx"]
+                next_t = anchors[pos]["tok_idx"]
+            else:
+                next_u, next_t = u_len, k_len
+            if (
+                cand["unit_idx"] <= prev_u
+                or cand["unit_idx"] >= next_u
+                or cand["tok_idx"] <= prev_t
+                or cand["tok_idx"] >= next_t
+            ):
+                continue
+            if cand["priority"] <= 2:
+                parent_u = max(unit_pref[next_u] - unit_pref[prev_u], 1e-6)
+                parent_t = max(tok_pref[next_t] - tok_pref[prev_t], 1e-6)
+                parent_ratio = parent_u / parent_t
+                left_ratio = max(unit_pref[cand["unit_idx"]] - unit_pref[prev_u], 1e-6) / max(tok_pref[cand["tok_idx"]] - tok_pref[prev_t], 1e-6)
+                right_ratio = max(unit_pref[next_u] - unit_pref[cand["unit_idx"]], 1e-6) / max(tok_pref[next_t] - tok_pref[cand["tok_idx"]], 1e-6)
+                l_dev = left_ratio / parent_ratio
+                r_dev = right_ratio / parent_ratio
+                if not (0.45 <= l_dev <= 2.2) or not (0.45 <= r_dev <= 2.2):
+                    continue
+            anchors.insert(pos, cand)
+
+        return anchors
+
+    def _interpolate_subsegment_times(self, sub_units: list, sub_chunk: list, sub_weights: list, min_start: float, next_pause_after: bool) -> list:
+        m = len(sub_units)
+        if m == 0 or not sub_chunk:
+            return []
+
+        total_w = max(sum(sub_weights), 1e-9)
+        curve = []
+        acc_w = 0.0
+        chunk_len = len(sub_chunk)
+        for idx, (tok, w) in enumerate(zip(sub_chunk, sub_weights)):
+            ns = acc_w / total_w
+            acc_w += w
+            ne = acc_w / total_w
+            ts = tok["start"]
+            te = max(tok["end"], ts)
+            if idx + 1 < chunk_len:
+                next_ts = sub_chunk[idx + 1]["start"]
+                if next_ts >= ts and te > next_ts:
+                    te = next_ts
+            curve.append((ns, ne, ts, te))
+
+        total_u = max(sum(u["weight"] for u in sub_units), 1e-9)
+        last_unit_tail = sub_units[-1]["is_modal_tail"] or sub_units[-1]["has_sustain_punct"]
+        first_unit_interj = sub_units[0]["is_interjection"]
+        curve_len = len(curve)
+
+        unit_ps = []
+        acc_u = 0.0
+        for unit in sub_units:
+            unit_ps.append(max(0.0, min(1.0, acc_u / total_u)))
+            acc_u += unit["weight"]
+
+        last_seg = curve[-1]
+        last_dur = max(last_seg[3] - last_seg[2], 0.0)
+        if curve_len > 1:
+            pre_dur = sum(min(max(te - ts, 0.0), 0.85) for _, _, ts, te in curve[:-1])
+            pre_u_w = max(total_u * last_seg[0], 0.5)
+            natural_pace = max(0.14, min(0.52, pre_dur / pre_u_w))
+        else:
+            natural_pace = max(0.14, min(0.55, (last_dur / total_u) * 0.72))
+
+        first_in_last = None
+        if last_dur > 0.75:
+            for idx, p in enumerate(unit_ps):
+                if p >= last_seg[0]:
+                    first_in_last = idx
+                    break
+
+        if first_in_last is not None:
+            offset_w = max(unit_ps[first_in_last] - last_seg[0], 0.0) * total_u
+            entry_cap = 0.32 if first_in_last + 1 == m else 0.24
+            melisma_entry_t = last_seg[2] + min(offset_w * natural_pace * 1.05, last_dur * entry_cap)
+            melisma_pre_w = sum(u["weight"] for u in sub_units[first_in_last:m - 1])
+            max_core_frac = 0.58 if (next_pause_after or last_unit_tail or curve_len == 1) else 0.68
+            if first_in_last + 1 < m:
+                tail_w = max(sub_units[m - 1]["weight"], 0.5)
+                lin_span = last_dur * (melisma_pre_w / (melisma_pre_w + tail_w))
+                pace_span = melisma_pre_w * natural_pace * 1.15
+                target_last = min(melisma_entry_t + min(pace_span, lin_span), last_seg[2] + last_dur * max_core_frac)
+            else:
+                target_last = melisma_entry_t
+            melisma_last_start_t = max(target_last, melisma_entry_t)
+        else:
+            melisma_entry_t = 0.0
+            melisma_last_start_t = 0.0
+            melisma_pre_w = 0.0
+
+        raw_times = []
+        for u_idx, p in enumerate(unit_ps):
+            if first_in_last is not None and u_idx >= first_in_last:
+                if u_idx + 1 == m:
+                    t = melisma_last_start_t
+                else:
+                    local_w = sum(u["weight"] for u in sub_units[first_in_last:u_idx])
+                    frac = max(0.0, min(1.0, local_w / max(melisma_pre_w, 1e-9)))
+                    t = melisma_entry_t + frac * (melisma_last_start_t - melisma_entry_t)
+            else:
+                val = curve[-1][3]
+                for c_idx, (ns, ne, ts, te) in enumerate(curve):
+                    if p < ne or c_idx + 1 == curve_len:
+                        span = max(ne - ns, 1e-9)
+                        ratio = max(0.0, min(1.0, (p - ns) / span))
+                        dur = max(te - ts, 0.0)
+                        if dur > 0.75:
+                            is_first_tok = c_idx == 0
+                            tok_gap_after = max(sub_chunk[c_idx + 1]["start"] - te, 0.0) if c_idx + 1 < curve_len else 0.0
+                            if is_first_tok and curve_len > 1 and first_unit_interj:
+                                gamma = max(1.0 - min((dur - 0.75) * 0.14, 0.22), 0.78)
+                            elif tok_gap_after >= 0.15:
+                                gamma = min(1.0 + min((dur - 0.75) * 0.22, 0.40), 1.40)
+                            else:
+                                gamma = min(1.0 + min((dur - 0.75) * 0.10, 0.15), 1.15)
+                            curved_ratio = ratio ** gamma
+                        else:
+                            curved_ratio = ratio
+                        val = ts + curved_ratio * dur
+                        break
+                t = val
+            raw_times.append(t)
+
+        if min_start > 0.0 and sub_chunk[0]["start"] <= min_start:
+            seg_start = min(min_start + 0.02, max(sub_chunk[-1]["end"], min_start))
+        else:
+            seg_start = max(sub_chunk[0]["start"], min_start)
+        seg_end = max(sub_chunk[-1]["end"], seg_start)
+        min_step = min(((seg_end - seg_start) / float(m)) * 0.32, 0.035) if (m > 1 and seg_end > seg_start) else 0.0
+
+        times = []
+        for idx, rt in enumerate(raw_times):
+            max_allowed = max(seg_end - min_step * float(m - idx), seg_start)
+            if idx == 0:
+                t = min(max(rt, seg_start), max_allowed)
+            else:
+                prev = times[idx - 1]
+                t = min(max(rt, prev + min_step), max(max_allowed, prev))
+            times.append(t)
+
+        return times
+
+    def _map_phrase_to_chunk(self, body: str, trailing_sep: str, chunk: list, chunk_weights: list, next_chunk_start: Optional[float], prepend_cp: bool, last_emitted_t: float, out: list) -> float:
+        units = self._tokenize_translation_units(body)
+        if not units or not chunk:
+            out.append(self._insert_cp_in_leading_paren(body) if prepend_cp else body)
+            out.append(trailing_sep)
+            return last_emitted_t
+
+        if any(self._is_sustain_punct(c) for c in trailing_sep):
+            has_multi = len(units) >= 2
+            if not units[-1]["has_sustain_punct"]:
+                units[-1]["has_sustain_punct"] = True
+                if has_multi:
+                    units[-1]["weight"] *= 1.18
+
+        chunk_end = max(chunk[-1]["end"], last_emitted_t)
+        has_pause_after = (next_chunk_start - chunk_end >= 0.04) if next_chunk_start is not None else False
+
+        anchors = self._find_internal_anchors(units, chunk, chunk_weights)
+        u_start = 0
+        t_start = 0
+        all_times = []
+
+        for anchor in anchors:
+            sub_times = self._interpolate_subsegment_times(
+                units[u_start:anchor["unit_idx"]],
+                chunk[t_start:anchor["tok_idx"]],
+                chunk_weights[t_start:anchor["tok_idx"]],
+                last_emitted_t,
+                anchor["is_pause_boundary"]
+            )
+            if sub_times:
+                last_emitted_t = sub_times[-1]
+            all_times.extend(sub_times)
+            u_start = anchor["unit_idx"]
+            t_start = anchor["tok_idx"]
+
+        tail_times = self._interpolate_subsegment_times(
+            units[u_start:],
+            chunk[t_start:],
+            chunk_weights[t_start:],
+            last_emitted_t,
+            has_pause_after
+        )
+        if tail_times:
+            last_emitted_t = tail_times[-1]
+        all_times.extend(tail_times)
+
+        for u_idx, (unit, t) in enumerate(zip(units, all_times)):
+            out.append(self._format_word_time(t))
+            if prepend_cp and u_idx == 0:
+                out.append(self._insert_cp_in_leading_paren(unit["text"]))
+            else:
+                out.append(unit["text"])
+
+        if trailing_sep:
+            if has_pause_after:
+                sep_t = max(chunk_end, last_emitted_t)
+                last_emitted_t = sep_t
+                out.append(self._format_word_time(sep_t))
+                out.append(trailing_sep)
+            else:
+                out.append(trailing_sep)
+
+        return last_emitted_t
+
+    def _align_plain_to_tokens(self, trans_text: str, valid_tokens: list, prepend_cp: bool, emit_final_end: bool) -> str:
+        trimmed_trans = trans_text.strip()
+        if not trimmed_trans:
+            return ""
+
+        clean_tokens = self._sanitize_orig_tokens(valid_tokens)
+        if not clean_tokens:
+            return self._format_bg_cp(trimmed_trans) if prepend_cp else trimmed_trans
+
+        prepared = self._ensure_bg_parens(trimmed_trans) if prepend_cp else trimmed_trans
+        weights = self._compute_token_weights(clean_tokens)
+        phrases = self._split_translation_phrases(prepared)
+        out = []
+        last_emitted_t = 0.0
+
+        ends = self._dp_split_phrases(phrases, clean_tokens, weights)
+        if ends is not None:
+            start_idx = 0
+            for seg_idx, (body, sep) in enumerate(phrases):
+                end_idx = ends[seg_idx]
+                chunk = clean_tokens[start_idx:end_idx]
+                chunk_w = weights[start_idx:end_idx]
+                next_start = clean_tokens[end_idx]["start"] if end_idx < len(clean_tokens) else None
+                last_emitted_t = self._map_phrase_to_chunk(
+                    body, sep, chunk, chunk_w, next_start, prepend_cp and seg_idx == 0, last_emitted_t, out
+                )
+                start_idx = end_idx
+        else:
+            last_emitted_t = self._map_phrase_to_chunk(
+                prepared, "", clean_tokens, weights, None, prepend_cp, last_emitted_t, out
+            )
+
+        if emit_final_end:
+            final_end = max([last_emitted_t] + [t["end"] for t in clean_tokens])
+            out.append(self._format_word_time(final_end))
+        return "".join(out)
+
+    def _align_translation_xml_to_ttml(self, trans_xml: str, orig_tokens: list) -> str:
+        valid_tokens = self._sanitize_orig_tokens(orig_tokens)
+
+        trans_main_xml, trans_bg_xmls, trans_bg_first = self._split_role_spans(trans_xml, "x-bg")
+        trans_main_plain = self._decode_plain_xml(trans_main_xml)
+        trans_bg_plain = " ".join(s for s in (self._decode_plain_xml(b) for b in trans_bg_xmls) if s)
+
+        if not valid_tokens:
+            if not trans_bg_plain:
+                return trans_main_plain
+            bg_cp = self._format_bg_cp(trans_bg_plain)
+            if not trans_main_plain:
+                return bg_cp
+            return f"{bg_cp} {trans_main_plain}" if trans_bg_first else f"{trans_main_plain} {bg_cp}"
+
+        orig_main = [t for t in valid_tokens if not t["is_bg"]]
+        orig_bg = [t for t in valid_tokens if t["is_bg"]]
+        orig_bg_first = valid_tokens[0]["is_bg"]
+
+        if not orig_main and orig_bg:
+            if trans_bg_plain and trans_main_plain:
+                full_bg = f"{trans_bg_plain} {trans_main_plain}" if trans_bg_first else f"{trans_main_plain} {trans_bg_plain}"
+            elif trans_bg_plain:
+                full_bg = trans_bg_plain
+            else:
+                full_bg = trans_main_plain
+            return self._align_plain_to_tokens(full_bg, orig_bg, True, True)
+
+        if not orig_bg:
+            if trans_bg_plain:
+                if not trans_main_plain:
+                    return self._align_plain_to_tokens(trans_bg_plain, orig_main, True, True)
+                combined = (
+                    f"{self._format_bg_cp(trans_bg_plain)} {trans_main_plain}"
+                    if trans_bg_first
+                    else f"{trans_main_plain} {self._format_bg_cp(trans_bg_plain)}"
+                )
+                return self._align_plain_to_tokens(combined, orig_main, False, True)
+            return self._align_plain_to_tokens(trans_main_plain, orig_main, False, True)
+
+        bg_first = trans_bg_first if trans_bg_plain else orig_bg_first
+
+        if not trans_bg_plain and trans_main_plain:
+            split_res = self._split_paren_bg(trans_main_plain, bg_first)
+            if split_res:
+                trans_main_plain, trans_bg_plain = split_res
+
+        if not trans_bg_plain:
+            return self._align_plain_to_tokens(trans_main_plain, orig_main, False, True)
+        if not trans_main_plain:
+            return self._align_plain_to_tokens(trans_bg_plain, orig_bg, True, True)
+
+        main_start = orig_main[0]["start"]
+        main_end = orig_main[-1]["end"]
+        bg_start = orig_bg[0]["start"]
+        bg_end = orig_bg[-1]["end"]
+
+        if bg_first:
+            emit_first_end = main_start - bg_end >= 0.04 or main_start < bg_end
+            bg_aligned = self._align_plain_to_tokens(trans_bg_plain, orig_bg, True, emit_first_end)
+            main_aligned = self._align_plain_to_tokens(trans_main_plain, orig_main, False, True)
+            return f"{bg_aligned} {main_aligned}"
+        else:
+            emit_first_end = bg_start - main_end >= 0.04 or bg_start < main_end
+            main_aligned = self._align_plain_to_tokens(trans_main_plain, orig_main, False, emit_first_end)
+            bg_aligned = self._align_plain_to_tokens(trans_bg_plain, orig_bg, True, True)
+            return f"{main_aligned} {bg_aligned}"
+
+    def _parse_ttml_to_lrc(self, ttml: str, client_storefront: str = None, offset_sec: float = 0.0) -> str:
+        try:
             lines = []
             
-            p_pattern = r'<p\s+([^>]*)>(.*?)</p>'
-            matches = list(re.finditer(p_pattern, ttml, re.DOTALL | re.IGNORECASE))
+            sf_lang = self._normalize_lyric_lang(client_storefront) if client_storefront else (self.lyrics_lang or self.storefront)
+            target_prefix = self._target_prefix_for(sf_lang)
+            is_hant = sf_lang in ['tw', 'hk', 'mo']
+            is_cn = sf_lang == 'cn'
+
+            trans_scope = ""
+            any_scope = ""
+            is_replacement = False
+            any_is_replacement = False
             
-            if matches:
-                for match in matches:
-                    attrs = match.group(1)
-                    content = match.group(2)
+            for div_match in re.finditer(r'(?is)<div[^>]*ttm:role="x-translation"[^>]*>(.*?)</div>', ttml):
+                block_xml = div_match.group(0)
+                block_content = div_match.group(1)
+                lang_attr_match = re.search(r'xml:lang="([^"]+)"', block_xml, re.I)
+                
+                if not lang_attr_match:
+                    if not any_scope: any_scope = block_content
+                    continue
                     
-                    begin_match = re.search(r'begin="([^"]+)"', attrs, re.IGNORECASE)
-                    if not begin_match: continue
-                    timestamp = self._convert_time(begin_match.group(1))
-                    
-                    original_text = re.sub(r'<[^>]+>', '', content)
-                    original_text = html.unescape(original_text)
-                    original_text = " ".join(original_text.split())
-                    
-                    trans_text = ""
-                    key_match = re.search(r'itunes:key="([^"]+)"', attrs, re.IGNORECASE)
+                lang_val = lang_attr_match.group(1).lower()
+                
+                if is_hant and ('hant' in lang_val or lang_val in ['zh-tw', 'zh-hk', 'zh-mo']):
+                    trans_scope = block_content
+                    break
+                elif is_cn and ('hans' in lang_val or lang_val in ['zh-cn', 'zh']):
+                    trans_scope = block_content
+                    break
+                elif not is_hant and not is_cn and lang_val.startswith(target_prefix):
+                    trans_scope = block_content
+                    break
+
+            if not trans_scope:
+                old_scope_match = re.search(r'(?is)<translations[^>]*>(.*?)</translations>', ttml)
+                if old_scope_match:
+                    all_translations = old_scope_match.group(1)
+                    for trans_match in re.finditer(r'(?is)<translation[^>]*>(.*?)</translation>', all_translations):
+                        node_xml = trans_match.group(0)
+                        node_content = trans_match.group(1)
+                        open_tag = node_xml.split(">", 1)[0].lower()
+                        node_is_repl = 'type="replacement"' in open_tag or "type='replacement'" in open_tag
+                        lang_attr_match = re.search(r'xml:lang="([^"]+)"', node_xml, re.I)
+                        
+                        if not lang_attr_match:
+                            if not any_scope:
+                                any_scope = node_content
+                                any_is_replacement = node_is_repl
+                            continue
+                            
+                        lang_val = lang_attr_match.group(1).lower()
+                        if is_hant and ('hant' in lang_val or lang_val in ['zh-tw', 'zh-hk', 'zh-mo']):
+                            trans_scope = node_content
+                            is_replacement = node_is_repl
+                            break
+                        elif is_cn and ('hans' in lang_val or lang_val in ['zh-cn', 'zh']):
+                            trans_scope = node_content
+                            is_replacement = node_is_repl
+                            break
+                        elif not is_hant and not is_cn and lang_val.startswith(target_prefix):
+                            trans_scope = node_content
+                            is_replacement = node_is_repl
+                            break
+
+            if not trans_scope:
+                trans_scope = any_scope
+                is_replacement = any_is_replacement
+            
+            main_ttml = re.sub(r'(?is)<div[^>]*ttm:role="x-translation"[^>]*>.*?</div>', '', ttml)
+            main_ttml = re.sub(r'(?is)<translations[^>]*>.*?</translations>', '', main_ttml)
+            
+            p_pattern = r'(?is)<p\b([^>]*)>(.*?)</p>'
+            p_items = []
+            for match in re.finditer(p_pattern, main_ttml):
+                attrs = match.group(1)
+                raw_content = match.group(2)
+                begin_match = re.search(r'(?i)begin="([^"]+)"', attrs)
+                b_sec = self._parse_time_seconds(begin_match.group(1)) if begin_match else None
+                begin_sec = max(b_sec + offset_sec, 0.0) if b_sec is not None else None
+                p_items.append((attrs, raw_content, begin_match is not None, begin_sec))
+
+            for p_idx, (attrs, raw_content, has_begin, begin_sec) in enumerate(p_items):
+                timestamp = (
+                    self._format_line_time(begin_sec)
+                    if begin_sec is not None
+                    else ("[00:00.00]" if has_begin else "")
+                )
+
+                next_line_start = None
+                if begin_sec is not None:
+                    for _, nc, _, nb in p_items[p_idx + 1:]:
+                        if nb is not None and nb > begin_sec + 0.02 and re.sub(r'<[^>]+>', '', nc).strip():
+                            next_line_start = nb
+                            break
+
+                cleaned_content, inline_trans_list, _ = self._split_role_spans(raw_content, "x-translation")
+                trans_raw_xml = " ".join(inline_trans_list)
+
+                original_text, orig_tokens = self._extract_ttml_line(cleaned_content, True, offset_sec, next_line_start)
+
+                if not trans_raw_xml.strip() and trans_scope:
+                    key_match = re.search(r'(?i)itunes:key="([^"]+)"', attrs)
                     if key_match:
                         itunes_key = key_match.group(1)
-                        trans_pattern = rf'<text[^>]*for="{itunes_key}"[^>]*>(.*?)</text>'
-                        trans_match = re.search(trans_pattern, ttml, re.DOTALL | re.IGNORECASE)
-                        
-                        if trans_match:
-                            raw_trans = trans_match.group(1)
-                            raw_trans = re.sub(r'<[^>]+>', '', raw_trans)
-                            raw_trans = html.unescape(raw_trans)
-                            trans_text = " ".join(raw_trans.split())
+                        needle_a = f'itunes:key="{itunes_key}"'
+                        needle_b = f'for="{itunes_key}"'
+                        pos = trans_scope.find(needle_a)
+                        if pos == -1:
+                            pos = trans_scope.find(needle_b)
+                        if pos != -1:
+                            gt_rel = trans_scope.find(">", pos)
+                            if gt_rel != -1:
+                                content_start = gt_rel + 1
+                                end_p = trans_scope.find("</p>", content_start)
+                                end_t = trans_scope.find("</text>", content_start)
+                                if end_p != -1 and (end_t == -1 or end_p < end_t):
+                                    e_idx = end_p
+                                else:
+                                    e_idx = end_t
+                                if e_idx != -1:
+                                    trans_raw_xml = trans_scope[content_start:e_idx]
+
+                if trans_raw_xml.strip():
+                    t_text, t_toks = self._extract_ttml_line(trans_raw_xml, True, offset_sec, next_line_start)
+                    if t_toks or not orig_tokens:
+                        trans_text = t_text
+                    else:
+                        trans_text = self._align_translation_xml_to_ttml(trans_raw_xml, orig_tokens)
+                else:
+                    trans_text = ""
                             
-                    if trans_text:
-                        lines.append(f"{timestamp}{trans_text}")
-                        
+                if is_replacement and trans_text:
+                    lines.append(f"{timestamp}{trans_text}")
+                else:
                     if original_text:
                         lines.append(f"{timestamp}{original_text}")
+                    if trans_text:
+                        lines.append(f"{timestamp}{trans_text}")
                                 
             return "\n".join(lines)
             
@@ -307,39 +3241,115 @@ class AppleMusicAPI:
             return ""
 
     async def get_similar_artists(self, artist_id: str, name: str = "") -> list:
-        storefronts_to_try = ["us", self.storefront] if self.storefront != "us" else ["us"]
+        cache_key = f"{self.storefront}_{artist_id}"
+        if cache_key in self.similar_artists_cache:
+            return self.similar_artists_cache[cache_key]
 
-        for sf in storefronts_to_try:
-            api_url = f"{self.base_url}/catalog/{sf}/artists/{artist_id}?include=similar-artists,related-artists"
+        async def _fetch():
+            if cache_key in self.similar_artists_cache:
+                return self.similar_artists_cache[cache_key]
+            result = await self._fetch_similar_artists_uncached(artist_id, name)
+            self.similar_artists_cache[cache_key] = result
+            return result
+
+        return await self._dedupe(f"similar_artists_{cache_key}", _fetch)
+
+    async def _fetch_similar_artists_uncached(self, artist_id: str, name: str = "") -> list:
+        async def fetch_api_similar(aid: str, client: httpx.AsyncClient) -> list:
+            related_nodes = []
             try:
-                async with httpx.AsyncClient(timeout=8.0) as client:
-                    resp = await client.get(api_url, headers=self.headers)
-                    if resp.status_code == 200:
-                        data = resp.json().get("data", [])
-                        if data:
-                            rels = data[0].get("relationships", {})
-                            related_data = rels.get("similar-artists", {}).get("data") or rels.get("related-artists", {}).get("data", [])
-                            if related_data:
-                                results = []
-                                for art in related_data:
-                                    art_id = str(art["id"])
-                                    pic_url = self.format_artwork(art.get("attributes", {}).get("artwork", {}).get("url", ""))
-                                    results.append({
-                                        "id": f"artist_{art_id}", "name": art.get("attributes", {}).get("name", "Unknown"),
-                                        "coverArt": f"artist_{art_id}", "artistImageUrl": pic_url,
-                                        "smallImageUrl": pic_url, "mediumImageUrl": pic_url, "largeImageUrl": pic_url,
-                                        "albumCount": 1
-                                    })
-                                return results
+                us_items = []
+                amp_us_url = f"https://amp-api.music.apple.com/v1/catalog/us/artists/{aid}/view/similar-artists"
+                amp_resp = await client.get(
+                    amp_us_url,
+                    headers=self.headers,
+                    params={"l": "zh-Hans-CN", "limit": "20", "platform": "web"}
+                )
+                if amp_resp.status_code == 200:
+                    us_items = amp_resp.json().get("data", []) or []
+
+                if not us_items:
+                    us_url = f"{self.base_url}/catalog/us/artists/{aid}?views=similar-artists"
+                    us_resp = await client.get(us_url, headers=self.headers)
+                    if us_resp.status_code == 200:
+                        us_data = us_resp.json().get("data", [])
+                        if us_data:
+                            us_items = us_data[0].get("views", {}).get("similar-artists", {}).get("data", []) or []
+
+                if us_items:
+                    if self.storefront == "us":
+                        return us_items
+
+                    ids = [str(i.get("id")) for i in us_items if i.get("id")][:30]
+                    c_map = {}
+                    if ids:
+                        local_url = f"{self.base_url}/catalog/{self.storefront}/artists?ids={','.join(ids)}"
+                        local_resp = await client.get(local_url, headers=self.headers)
+                        if local_resp.status_code == 200:
+                            for item in local_resp.json().get("data", []):
+                                if item.get("id"):
+                                    c_map[str(item["id"])] = item
+
+                    for item in us_items[:20]:
+                        iid = str(item.get("id"))
+                        merged = dict(item)
+                        us_attr = dict(item.get("attributes", {}))
+                        if iid in c_map:
+                            local_attr = dict(c_map[iid].get("attributes", {}))
+                            if not local_attr.get("artwork", {}).get("url") and us_attr.get("artwork", {}).get("url"):
+                                local_attr["artwork"] = us_attr["artwork"]
+                            merged["attributes"] = local_attr
+                        else:
+                            if "url" in us_attr:
+                                us_attr["url"] = us_attr["url"].replace("/us/", f"/{self.storefront}/")
+                            merged["attributes"] = us_attr
+                        related_nodes.append(merged)
             except Exception:
                 pass
+                
+            return related_nodes
 
+        client = self._get_http_client()
+        initial_similar = await fetch_api_similar(artist_id, client)
+        
+        if initial_similar:
+            seen_ids = {str(artist_id)}
+            final_results = []
+            
+            for art in initial_similar:
+                    art_id = str(art.get("id"))
+                    if not art_id or art_id in seen_ids:
+                        continue
+                        
+                    attr = art.get("attributes", {})
+                    artwork_url = attr.get("artwork", {}).get("url", "")
+                    if not artwork_url:
+                        continue
+                        
+                    pic_url = self.format_artwork(artwork_url)
+                    if not pic_url:
+                        continue
+                        
+                    seen_ids.add(art_id)
+                    final_results.append({
+                        "id": f"artist_{art_id}", 
+                        "name": attr.get("name", "Unknown"),
+                        "coverArt": f"artist_{art_id}", 
+                        "artistImageUrl": pic_url,
+                        "smallImageUrl": pic_url, 
+                        "mediumImageUrl": pic_url, 
+                        "largeImageUrl": pic_url,
+                        "albumCount": 1
+                    })
+                    
+            if final_results:
+                return final_results
+                    
         import urllib.parse
         import re
         from bs4 import BeautifulSoup
         
         name_slug = urllib.parse.quote(name.lower().replace(' ', '-')) if name else "artist"
-        
         url = f"https://music.apple.com/us/artist/{name_slug}/{artist_id}/see-all?section=similar-artists"
         
         headers = {
@@ -351,8 +3361,8 @@ class AppleMusicAPI:
         async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
             try:
                 resp = await client.get(url, headers=headers)
-                
                 url_str = str(resp.url)
+                
                 if '/new' in url_str or '/browse' in url_str or '/room/' in url_str or '/grouping/' in url_str:
                     return []
                 
@@ -405,7 +3415,7 @@ class AppleMusicAPI:
                             img_url = img.get('src')
                     
                     if img_url:
-                        img_url = re.sub(r'/\d+x\d+[a-zA-Z0-9-]*\.[a-zA-Z]+', '/300x300bb.jpg', img_url)
+                        img_url = re.sub(r'/\d+x\d+[a-zA-Z0-9-]*\.[a-zA-Z]+', '/800x800bb.jpg', img_url)
                         
                     related.append({
                         "id": f"artist_{rel_id}", "name": rel_name,
@@ -418,36 +3428,1108 @@ class AppleMusicAPI:
             except Exception:
                 return []
 
+    _top_albums_cache = {}
+    _top_albums_lock = asyncio.Lock()
+
     async def get_top_100_albums(self) -> list:
-        url = "https://classical.music.apple.com/api/classical/v7/query/view/us/section/6503959519/albums"
-        headers = {
-            "accept": "*/*", "auth-storefront": "us",
-            "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
-        }
-        params = {"platform": "web", "limit": 100, "l": "zh-CN"}
+        cache_key = f"top_albums_v2_{self.storefront}"
         
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        cached_data = await self._read_file_cache(cache_key, 43200)
+        if cached_data:
+            return cached_data
+
+        async def _fetch():
+            cached_again = await self._read_file_cache(cache_key, 43200)
+            if cached_again:
+                return cached_again
+            return await self._fetch_top_100_albums_uncached(cache_key)
+
+        return await self._dedupe(cache_key, _fetch)
+
+    async def _fetch_top_100_albums_uncached(self, cache_key: str) -> list:
+        sf = self.storefront
+        groupings_url = f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/groupings?extend=artistUrl%2CeditorialArtwork%2CplainEditorialNotes&extend%5Bstation-events%5D=editorialVideo&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount&fields%5Bartists%5D=name%2Curl%2Cartwork%2CeditorialArtwork%2CgenreNames%2CplainEditorialNotes&format%5Bresources%5D=map&include%5Balbums%5D=artists&include%5Bmusic-videos%5D=artists&include%5Bsongs%5D=artists&include%5Bstations%5D=events%2Cradio-show&name=music&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums&tabs=nonsubscriber"
+        
+        client = self._get_http_client()
+        if True:
             try:
-                resp = await client.get(url, params=params, headers=headers)
-                if resp.status_code == 200:
-                    items = resp.json().get("firstPage", {}).get("items", [])
-                    album_ids = [str(item.get("id")) for item in items if item.get("id")]
+                resp = await client.get(groupings_url, headers=self.headers)
+                if resp.status_code != 200: return []
+                data = resp.json()
+
+                best_score = -1
+                room_id = ""
+                lang = ""
+
+                def search_elements(val):
+                    nonlocal best_score, room_id, lang
+                    if isinstance(val, dict):
+                        if val.get("type") == "editorial-elements":
+                            el_id = val.get("id")
+                            if el_id:
+                                score = 0
+                                current_lang = ""
+                                attr = val.get("attributes", {})
+                                
+                                if str(attr.get("editorialElementKind", "")) == "326": score += 500
+                                if "albums" in attr.get("resourceTypes", []): score += 300
+                                
+                                name = attr.get("name", "").lower()
+                                if name in ["本周新发行", "新发行"]: score += 10000
+                                elif "本周新发行" in name: score += 5000
+                                elif "dj" in name or "混音" in name: score -= 1000
+                                elif "新" in name: score += 100
+                                elif any(kw in name for kw in ["new", "latest", "release"]): score += 200
+                                
+                                href = val.get("href", "")
+                                if "?l=" in href:
+                                    current_lang = href.split("?l=")[1].split("&")[0]
+
+                                if score > best_score and score > 0:
+                                    best_score = score
+                                    room_id = el_id
+                                    lang = current_lang
+                        for v in val.values(): search_elements(v)
+                    elif isinstance(val, list):
+                        for item in val: search_elements(item)
+
+                search_elements(data)
+                
+                if not lang: lang = "zh-Hans-CN"
+                if not room_id: return []
+
+                items_out = []
+                seen_ids = set()
+                incomplete_albums = []
+                pages_fetched = 0
+                
+                fetch_url = f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/rooms/{room_id}?extend=offers%2CseoDescription%2CseoTitle&extend%5Balbums%5D=artistUrl&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount&format%5Bresources%5D=map&include%5Balbums%5D=artists%2Ccomposers&include%5Bsongs%5D=artists%2Ccomposers&l={lang}&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums"
+                
+                while fetch_url and pages_fetched < 10:
+                    try:
+                        room_resp = await client.get(fetch_url, headers=self.headers)
+                        if room_resp.status_code != 200: break
+                        room_data = room_resp.json()
+                        next_url = ""
+
+                        def process_item(item, aid):
+                            if aid not in seen_ids:
+                                seen_ids.add(aid)
+                                attr = item.get("attributes")
+                                if attr and attr.get("name"):
+                                    items_out.append(item)
+                                else:
+                                    incomplete_albums.append(aid)
+
+                        def parse_items(source):
+                            if isinstance(source, dict):
+                                for aid, item in source.items(): process_item(item, aid)
+                            elif isinstance(source, list):
+                                for item in source:
+                                    if item.get("type") == "albums":
+                                        aid = item.get("id")
+                                        if aid: process_item(item, aid)
+
+                        parse_items(room_data.get("resources", {}).get("albums"))
+                        parse_items(room_data.get("data"))
+                        parse_items(room_data.get("included"))
+
+                        if pages_fetched == 0:
+                            try:
+                                next_url = room_data["data"][0]["relationships"]["contents"]["links"]["related"]
+                            except (KeyError, IndexError, TypeError):
+                                next_url = f"/v1/editorial/{sf}/rooms/{room_id}/contents?l={lang}&offset=0"
+                        else:
+                            next_url = room_data.get("next") or room_data.get("links", {}).get("next", "")
+
+                        if next_url:
+                            fetch_url = next_url if next_url.startswith("http") else f"https://amp-api-edge.music.apple.com{next_url}"
+                        else:
+                            fetch_url = ""
+                            
+                        pages_fetched += 1
+                    except Exception as e:
+                        print(f"[翻页抓取中断] {e}")
+                        break
+
+                if incomplete_albums:
+                    for i in range(0, len(incomplete_albums), 100):
+                        chunk = incomplete_albums[i:i+100]
+                        ids_str = ",".join(chunk)
+                        batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={ids_str}&extend=editorialNotes"
+                        try:
+                            batch_resp = await client.get(batch_url, headers=self.headers)
+                            if batch_resp.status_code == 200:
+                                batch_data = batch_resp.json()
+                                for item in batch_data.get("data", []):
+                                    if item.get("id"): items_out.append(item)
+                        except Exception:
+                            continue
+
+                missing_traits_map = {
+                    str(al.get("id")): al
+                    for al in items_out
+                    if al.get("id") and not al.get("attributes", {}).get("audioTraits")
+                }
+                if missing_traits_map:
+                    missing_ids = list(missing_traits_map.keys())
+                    for i in range(0, len(missing_ids), 50):
+                        chunk = missing_ids[i:i+50]
+                        ids_str = ",".join(chunk)
+                        batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={ids_str}"
+                        try:
+                            batch_resp = await client.get(batch_url, headers=self.headers)
+                            if batch_resp.status_code == 200:
+                                for item in batch_resp.json().get("data", []):
+                                    aid = str(item.get("id", ""))
+                                    if aid in missing_traits_map:
+                                        item_attr = item.get("attributes", {})
+                                        target_attr = missing_traits_map[aid].setdefault("attributes", {})
+                                        if item_attr.get("audioTraits"):
+                                            target_attr["audioTraits"] = item_attr["audioTraits"]
+                                        if item_attr.get("contentRating") and not target_attr.get("contentRating"):
+                                            target_attr["contentRating"] = item_attr["contentRating"]
+                        except Exception:
+                            continue
+
+                for al in items_out:
+                    attr = al.setdefault("attributes", {})
+                    artwork = attr.get("artwork")
                     
-                    if album_ids:
-                        ids_str = ",".join(album_ids)
-                        catalog_url = f"{self.base_url}/catalog/{self.storefront}/albums"
-                        cat_resp = await client.get(catalog_url, headers=self.headers, params={"ids": ids_str})
-                        if cat_resp.status_code == 200:
-                            return cat_resp.json().get("data", [])
+                    if not artwork or not isinstance(artwork, dict) or not artwork.get("url"):
+                        ed_art = attr.get("editorialArtwork", {})
+                        found_cover = False
+                        for k, v in ed_art.items():
+                            if isinstance(v, dict) and v.get("url"):
+                                attr["artwork"] = v
+                                found_cover = True
+                                break
+                        if not found_cover:
+                            attr["artwork"] = {"url": ""} 
+                    else:
+                        attr["artwork"] = artwork
+                        
+                items_out.sort(key=lambda x: x.get("attributes", {}).get("releaseDate", "1970"), reverse=True)
+                
+                if items_out:
+                    await self._write_file_cache(cache_key, items_out)
+                
+                return items_out
+
             except Exception as e:
-                print(f"[Top 100] 批量获取真实数据失败: {e}")
+                print(f"[主页推荐] 获取真实数据失败: {e}")
+                
         return []
 
+    async def get_atmos_albums(self) -> list:
+        cache_key = f"atmos_albums_v1_{self.storefront}"
+
+        cached_data = await self._read_file_cache(cache_key, 43200)
+        if cached_data:
+            return cached_data
+
+        async def _fetch():
+            cached_again = await self._read_file_cache(cache_key, 43200)
+            if cached_again:
+                return cached_again
+            return await self._fetch_atmos_albums_uncached(cache_key)
+
+        return await self._dedupe(cache_key, _fetch)
+
+    async def _fetch_atmos_albums_uncached(self, cache_key: str) -> list:
+        room_ids = ["6737995014", "6737995017"]
+        client = self._get_http_client()
+
+        async def fetch_room(room_id: str):
+            storefronts = [self.storefront]
+            if self.storefront != "cn":
+                storefronts.append("cn")
+
+            for sf in storefronts:
+                lang = self._lang_param_for(sf).split(",")[0]
+                fetch_url = (
+                    f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/rooms/{room_id}"
+                    f"?art%5Burl%5D=c%2Cf&extend=offers%2CseoDescription%2CseoTitle"
+                    f"&extend%5Balbums%5D=artistUrl"
+                    f"&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CeditorialNotes%2CgenreNames%2CisSingle%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount%2Cupc"
+                    f"&format%5Bresources%5D=map&include%5Balbums%5D=artists%2Ccomposers"
+                    f"&include%5Bsongs%5D=artists%2Ccomposers&l={lang}"
+                    f"&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums"
+                )
+                room_items = []
+                room_seen = set()
+                room_incomplete = []
+                seen_urls = set()
+                pages_fetched = 0
+                got_ok = False
+
+                while fetch_url and pages_fetched < 30:
+                    if fetch_url in seen_urls:
+                        break
+                    seen_urls.add(fetch_url)
+                    try:
+                        room_resp = await client.get(fetch_url, headers=self.headers)
+                        if room_resp.status_code != 200:
+                            break
+                        got_ok = True
+                        room_data = room_resp.json()
+                        albums_map = dict(room_data.get("resources", {}).get("albums", {}) or {})
+                        ordered_ids = []
+                        contents_rel = {}
+
+                        if pages_fetched == 0:
+                            rooms_map = room_data.get("resources", {}).get("rooms", {}) or {}
+                            room_obj = rooms_map.get(room_id) or (next(iter(rooms_map.values()), {}) if rooms_map else {})
+                            contents_rel = room_obj.get("relationships", {}).get("contents", {}) or {}
+                            for ref in (contents_rel.get("data") or []):
+                                if isinstance(ref, dict) and ref.get("type") == "albums" and ref.get("id"):
+                                    ordered_ids.append(str(ref["id"]))
+
+                        for ref in (room_data.get("data") or []):
+                            if isinstance(ref, dict) and ref.get("type") == "albums" and ref.get("id"):
+                                aid = str(ref["id"])
+                                ordered_ids.append(aid)
+                                if ref.get("attributes") and aid not in albums_map:
+                                    albums_map[aid] = ref
+
+                        for inc in (room_data.get("included") or []):
+                            if isinstance(inc, dict) and inc.get("type") == "albums" and inc.get("id") and inc.get("attributes"):
+                                albums_map.setdefault(str(inc["id"]), inc)
+
+                        for aid in ordered_ids:
+                            if aid in room_seen:
+                                continue
+                            room_seen.add(aid)
+                            item = albums_map.get(aid)
+                            if item and item.get("attributes") and item["attributes"].get("name"):
+                                room_items.append(item)
+                            else:
+                                room_incomplete.append(aid)
+
+                        for aid, item in albums_map.items():
+                            aid_str = str(aid)
+                            if aid_str in room_seen:
+                                continue
+                            if isinstance(item, dict) and item.get("attributes") and item["attributes"].get("name"):
+                                room_seen.add(aid_str)
+                                room_items.append(item)
+
+                        next_url = ""
+                        if pages_fetched == 0:
+                            next_url = contents_rel.get("next") or contents_rel.get("links", {}).get("next", "")
+                            if not next_url:
+                                try:
+                                    d0_contents = room_data["data"][0]["relationships"]["contents"]
+                                    next_url = d0_contents.get("next") or d0_contents.get("links", {}).get("next") or d0_contents.get("links", {}).get("related", "")
+                                except (KeyError, IndexError, TypeError):
+                                    pass
+                            if not next_url:
+                                next_url = room_data.get("next") or room_data.get("links", {}).get("next", "")
+                            if not next_url and not room_items and not room_incomplete:
+                                next_url = f"/v1/editorial/{sf}/rooms/{room_id}/contents?l={lang}&offset=0"
+                        else:
+                            next_url = room_data.get("next") or room_data.get("links", {}).get("next", "")
+
+                        if next_url:
+                            next_full = next_url if next_url.startswith("http") else f"https://amp-api-edge.music.apple.com{next_url}"
+                            parsed = urllib.parse.urlsplit(next_full)
+                            q_dict = dict(urllib.parse.parse_qsl(parsed.query))
+                            q_dict["l"] = lang
+                            q_dict["art[url]"] = "f"
+                            q_dict["format[resources]"] = "map"
+                            q_dict["platform"] = "web"
+                            q_dict["extend[albums]"] = "artistUrl"
+                            q_dict["include[albums]"] = "artists,composers"
+                            fetch_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
+                        else:
+                            fetch_url = ""
+
+                        pages_fetched += 1
+                    except Exception as e:
+                        print(f"[Atmos翻页抓取中断] room={room_id}: {e}")
+                        break
+
+                if got_ok and (room_items or room_incomplete):
+                    return sf, room_items, room_incomplete
+
+            return self.storefront, [], []
+
+        room_results = await asyncio.gather(*(fetch_room(rid) for rid in room_ids), return_exceptions=True)
+
+        items_out = []
+        seen_ids = set()
+        incomplete_by_sf = {}
+
+        for res in room_results:
+            if isinstance(res, Exception) or not isinstance(res, tuple):
+                continue
+            sf_used, r_items, r_incomplete = res
+            for al in r_items:
+                aid = str(al.get("id", ""))
+                if not aid or aid in seen_ids:
+                    continue
+                seen_ids.add(aid)
+                items_out.append(al)
+            if r_incomplete:
+                incomplete_by_sf.setdefault(sf_used, []).extend(r_incomplete)
+
+        for sf_used, inc_ids in incomplete_by_sf.items():
+            pending_ids = []
+            for aid in inc_ids:
+                if aid and aid not in seen_ids:
+                    seen_ids.add(aid)
+                    pending_ids.append(aid)
+            for i in range(0, len(pending_ids), 100):
+                chunk = pending_ids[i:i + 100]
+                ids_str = ",".join(chunk)
+                batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf_used}/albums?ids={ids_str}&include=artists,composers&extend=editorialNotes"
+                try:
+                    batch_resp = await client.get(batch_url, headers=self.headers)
+                    if batch_resp.status_code == 200:
+                        for item in batch_resp.json().get("data", []):
+                            if item.get("id") and item.get("attributes"):
+                                items_out.append(item)
+                except Exception:
+                    continue
+
+        for al in items_out:
+            attr = al.setdefault("attributes", {})
+            traits = list(attr.get("audioTraits") or [])
+            if not any("atmos" in str(t).lower() or "spatial" in str(t).lower() for t in traits):
+                traits.append("atmos")
+            attr["audioTraits"] = traits
+
+            artwork = attr.get("artwork")
+            if not artwork or not isinstance(artwork, dict) or not artwork.get("url"):
+                ed_art = attr.get("editorialArtwork", {})
+                found_cover = False
+                for k, v in ed_art.items():
+                    if isinstance(v, dict) and v.get("url"):
+                        attr["artwork"] = v
+                        found_cover = True
+                        break
+                if not found_cover:
+                    attr["artwork"] = {"url": ""}
+            else:
+                attr["artwork"] = artwork
+
+        if items_out:
+            await self._write_file_cache(cache_key, items_out)
+
+        return items_out
+
+    def _index_genres(self, genres_list: List[dict]):
+        name_map = {}
+        id_map = {}
+        for g in (genres_list or []):
+            gid = str(g.get("id") or "").strip()
+            short_name = str(g.get("name") or "").strip()
+            full_name = str(g.get("fullName") or "").strip()
+            if not gid or not short_name:
+                continue
+            id_map[gid] = g
+            for candidate in (short_name, full_name):
+                c = candidate.strip().lower()
+                if c:
+                    name_map.setdefault(c, gid)
+                if c.startswith("apple music "):
+                    stripped = c[len("apple music "):].strip()
+                    if stripped:
+                        name_map.setdefault(stripped, gid)
+            if "/" in short_name:
+                for part in short_name.split("/"):
+                    p = part.strip().lower()
+                    if len(p) >= 2:
+                        name_map.setdefault(p, gid)
+            if short_name.endswith("音乐") and len(short_name) >= 4:
+                name_map.setdefault(short_name[:-2].lower(), gid)
+            if short_name.endswith("乐") and len(short_name) >= 3:
+                name_map.setdefault(short_name[:-1].lower(), gid)
+
+        alias_pairs = [
+            ("古典", "古典音乐"),
+            ("流行", "国际流行"),
+            ("r&b/灵魂乐", "r&b"),
+            ("基督教与福音", "基督教音乐"),
+            ("华语流行", "c-pop"),
+            ("国语流行", "c-pop"),
+            ("粤语流行", "c-pop")
+        ]
+        for alias, target in alias_pairs:
+            if alias not in name_map and target in name_map:
+                name_map[alias] = name_map[target]
+
+        self._genres_mem = genres_list
+        self._genre_name_to_id = name_map
+        self._genre_id_to_meta = id_map
+
+    def _ensure_genres_indexed_sync(self):
+        if self._genres_mem is not None:
+            return
+        cache_key = f"genres_room_6456176470_{self.storefront}"
+        if self._file_cache_mem is None:
+            self._file_cache_mem = self._load_file_cache_sync()
+        cached_item = self._file_cache_mem.get(cache_key)
+        if cached_item and isinstance(cached_item.get("data"), list) and cached_item["data"]:
+            self._index_genres(cached_item["data"])
+
+    def resolve_genre_id(self, genre_name: str) -> str:
+        import hashlib
+        g = str(genre_name or "").strip()
+        if not g:
+            return ""
+        self._ensure_genres_indexed_sync()
+        key = g.lower()
+        if key in self._genre_name_to_id:
+            return self._genre_name_to_id[key]
+        if "/" in key:
+            for part in key.split("/"):
+                p = part.strip()
+                if p in self._genre_name_to_id:
+                    return self._genre_name_to_id[p]
+        if len(key) >= 2 and self._genres_mem:
+            for item in self._genres_mem:
+                sn = str(item.get("name") or "").strip().lower()
+                if sn and (key in sn or sn in key):
+                    return str(item["id"])
+        md5_id = hashlib.md5(g.encode("utf-8")).hexdigest()[:16]
+        self._genre_md5_to_name[md5_id] = g
+        return md5_id
+
+    async def resolve_genre_target(self, genre_id_or_name: str):
+        val = str(genre_id_or_name or "").strip()
+        if not val:
+            return "", ""
+        if self._genres_mem is None:
+            await self.get_genres()
+        if val in self._genre_id_to_meta:
+            return val, self._genre_id_to_meta[val].get("name", "")
+        if val.isdigit():
+            return val, ""
+        if val in self._genre_md5_to_name:
+            g_name = self._genre_md5_to_name[val]
+            mapped = self._genre_name_to_id.get(g_name.lower(), "")
+            if mapped:
+                return mapped, g_name
+            return "", g_name
+        lower_val = val.lower()
+        if lower_val in self._genre_name_to_id:
+            cid = self._genre_name_to_id[lower_val]
+            return cid, self._genre_id_to_meta.get(cid, {}).get("name", val)
+        if "/" in lower_val:
+            for part in lower_val.split("/"):
+                p = part.strip()
+                if p in self._genre_name_to_id:
+                    cid = self._genre_name_to_id[p]
+                    return cid, self._genre_id_to_meta.get(cid, {}).get("name", val)
+        if len(lower_val) >= 2 and self._genres_mem:
+            for item in self._genres_mem:
+                sn = str(item.get("name") or "").strip().lower()
+                if sn and (lower_val in sn or sn in lower_val):
+                    return str(item["id"]), item.get("name", val)
+        return "", val
+
+    async def get_genres(self) -> list:
+        cache_key = f"genres_room_6456176470_{self.storefront}"
+
+        cached_data = await self._read_file_cache(cache_key, 43200)
+        if cached_data:
+            if self._genres_mem is None:
+                self._index_genres(cached_data)
+            return cached_data
+
+        async def _fetch():
+            cached_again = await self._read_file_cache(cache_key, 43200)
+            if cached_again:
+                if self._genres_mem is None:
+                    self._index_genres(cached_again)
+                return cached_again
+            return await self._fetch_genres_uncached(cache_key)
+
+        return await self._dedupe(cache_key, _fetch)
+
+    async def _fetch_genres_uncached(self, cache_key: str) -> list:
+        sf = self.storefront
+        lang = self._lang_param_for(sf).split(",")[0]
+        client = self._get_http_client()
+        fetch_url = (
+            f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/rooms/6456176470"
+            f"?art%5Burl%5D=c%2Cf&extend=offers%2CseoDescription%2CseoTitle"
+            f"&extend%5Balbums%5D=artistUrl"
+            f"&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CcontentRating%2CeditorialArtwork%2CeditorialNotes%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount"
+            f"&format%5Bresources%5D=map&include%5Balbums%5D=artists%2Ccomposers"
+            f"&include%5Bsongs%5D=artists%2Ccomposers&l={lang}"
+            f"&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums"
+        )
+
+        genres_out = []
+        seen_ids = set()
+        seen_urls = set()
+        pages_fetched = 0
+
+        while fetch_url and pages_fetched < 10:
+            if fetch_url in seen_urls:
+                break
+            seen_urls.add(fetch_url)
+            try:
+                resp = await client.get(fetch_url, headers=self.headers)
+                if resp.status_code != 200:
+                    break
+                payload = resp.json()
+                resources = payload.get("resources", {}) or {}
+                curators_map = dict(resources.get("apple-curators", {}) or {})
+                ordered_ids = []
+                contents_rel = {}
+
+                if pages_fetched == 0:
+                    rooms_map = resources.get("rooms", {}) or {}
+                    room_obj = rooms_map.get("6456176470") or (next(iter(rooms_map.values()), {}) if rooms_map else {})
+                    contents_rel = room_obj.get("relationships", {}).get("contents", {}) or {}
+                    for ref in (contents_rel.get("data") or []):
+                        if isinstance(ref, dict) and ref.get("id"):
+                            ordered_ids.append(str(ref["id"]))
+
+                for ref in (payload.get("data") or []):
+                    if isinstance(ref, dict) and ref.get("type") == "apple-curators" and ref.get("id"):
+                        cid = str(ref["id"])
+                        ordered_ids.append(cid)
+                        if ref.get("attributes") and cid not in curators_map:
+                            curators_map[cid] = ref
+
+                for cid in ordered_ids:
+                    if cid in seen_ids:
+                        continue
+                    item = curators_map.get(cid)
+                    if not item or not item.get("attributes"):
+                        continue
+                    attr = item.get("attributes", {})
+                    short_name = str(attr.get("shortName") or attr.get("name") or "").strip()
+                    if not short_name:
+                        continue
+                    seen_ids.add(cid)
+                    ed = attr.get("editorialNotes") or {}
+                    genres_out.append({
+                        "id": cid,
+                        "name": short_name,
+                        "fullName": str(attr.get("name") or short_name).strip(),
+                        "cover": self.format_artwork((attr.get("artwork") or {}).get("url", "")),
+                        "description": re.sub(r'<[^>]+>', '', str(ed.get("standard") or ed.get("short") or "")).strip()
+                    })
+
+                for cid, item in curators_map.items():
+                    cid_str = str(cid)
+                    if cid_str in seen_ids or not isinstance(item, dict) or not item.get("attributes"):
+                        continue
+                    attr = item.get("attributes", {})
+                    short_name = str(attr.get("shortName") or attr.get("name") or "").strip()
+                    if not short_name:
+                        continue
+                    seen_ids.add(cid_str)
+                    ed = attr.get("editorialNotes") or {}
+                    genres_out.append({
+                        "id": cid_str,
+                        "name": short_name,
+                        "fullName": str(attr.get("name") or short_name).strip(),
+                        "cover": self.format_artwork((attr.get("artwork") or {}).get("url", "")),
+                        "description": re.sub(r'<[^>]+>', '', str(ed.get("standard") or ed.get("short") or "")).strip()
+                    })
+
+                next_url = ""
+                if pages_fetched == 0:
+                    next_url = contents_rel.get("next") or contents_rel.get("links", {}).get("next", "")
+                    if not next_url:
+                        next_url = payload.get("next") or payload.get("links", {}).get("next", "")
+                else:
+                    next_url = payload.get("next") or payload.get("links", {}).get("next", "")
+
+                if next_url:
+                    next_full = next_url if next_url.startswith("http") else f"https://amp-api-edge.music.apple.com{next_url}"
+                    parsed = urllib.parse.urlsplit(next_full)
+                    q_dict = dict(urllib.parse.parse_qsl(parsed.query))
+                    q_dict["l"] = lang
+                    q_dict["art[url]"] = "f"
+                    q_dict["format[resources]"] = "map"
+                    q_dict["platform"] = "web"
+                    fetch_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
+                else:
+                    fetch_url = ""
+
+                pages_fetched += 1
+            except Exception as e:
+                print(f"[流派列表抓取中断] {e}")
+                break
+
+        if genres_out:
+            self._index_genres(genres_out)
+            await self._write_file_cache(cache_key, genres_out)
+        else:
+            self._genres_mem = []
+
+        return genres_out
+
+    async def get_genre_content(self, genre_id_or_name: str) -> dict:
+        curator_id, fallback_name = await self.resolve_genre_target(genre_id_or_name)
+        if not curator_id:
+            if fallback_name:
+                res = await self.search(fallback_name, limit=25, types="albums")
+                return {
+                    "curator_id": "",
+                    "name": fallback_name,
+                    "cover": "",
+                    "description": "",
+                    "albums": res.get("albums", []),
+                    "videos": []
+                }
+            return {"curator_id": "", "name": "", "cover": "", "description": "", "albums": [], "videos": []}
+
+        cache_key = f"{self.storefront}_{curator_id}"
+        if cache_key in self.genre_content_cache:
+            return self.genre_content_cache[cache_key]
+
+        async def _fetch():
+            if cache_key in self.genre_content_cache:
+                return self.genre_content_cache[cache_key]
+
+            sf = self.storefront
+            lang = self._lang_param_for(sf).split(",")[0]
+            client = self._get_http_client()
+            curator_url = (
+                f"https://amp-api.music.apple.com/v1/catalog/{sf}/apple-curators/{curator_id}"
+                f"?art%5Burl%5D=c%2Cf&extend=editorialArtwork%2CseoDescription%2CseoTitle"
+                f"&extend%5Bapple-curators%5D=plainEditorialNotes%2CplaylistCount"
+                f"&extend%5Bcurators%5D=plainEditorialNotes%2CplaylistCount"
+                f"&extend%5Balbums%5D=artistUrl"
+                f"&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2CeditorialNotes%2CgenreNames%2CisSingle%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount%2Cupc"
+                f"&format%5Bresources%5D=map&include=grouping%2Cplaylists"
+                f"&include%5Balbums%5D=artists%2Ccomposers"
+                f"&include%5Bmusic-videos%5D=artists"
+                f"&include%5Beditorial-elements%5D=children%2Ccontents%2Croom"
+                f"&include%5Bsongs%5D=artists&l={lang}&omit%5Bresource%5D=autos&platform=web"
+            )
+
+            genre_meta = self._genre_id_to_meta.get(curator_id, {})
+            genre_name = str(genre_meta.get("name") or fallback_name or "").strip()
+            genre_cover = str(genre_meta.get("cover") or "").strip()
+            genre_desc = str(genre_meta.get("description") or "").strip()
+
+            albums_out = []
+            videos_out = []
+            seen_album_ids = set()
+            seen_video_ids = set()
+            incomplete_album_ids = []
+            incomplete_video_ids = []
+            spatial_album_ids = set()
+            album_room_ids = []
+            video_room_ids = []
+            seen_album_rooms = set()
+            seen_video_rooms = set()
+
+            try:
+                resp = await client.get(curator_url, headers=self.headers)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    resources = payload.get("resources", {}) or {}
+                    curators_map = resources.get("apple-curators", {}) or {}
+                    curator_obj = curators_map.get(curator_id) or (next(iter(curators_map.values()), {}) if curators_map else {})
+                    if isinstance(curator_obj, dict) and curator_obj.get("attributes"):
+                        c_attr = curator_obj["attributes"]
+                        if not genre_name:
+                            genre_name = str(c_attr.get("shortName") or c_attr.get("name") or "").strip()
+                        if not genre_cover:
+                            genre_cover = self.format_artwork((c_attr.get("artwork") or {}).get("url", ""))
+                        if not genre_desc:
+                            c_notes = c_attr.get("plainEditorialNotes") or c_attr.get("editorialNotes") or {}
+                            genre_desc = re.sub(r'<[^>]+>', '', str(c_notes.get("standard") or c_notes.get("short") or "")).strip()
+
+                    albums_map = dict(resources.get("albums", {}) or {})
+                    videos_map = dict(resources.get("music-videos", {}) or {})
+                    elements_map = resources.get("editorial-elements", {}) or {}
+                    rooms_map = resources.get("rooms", {}) or {}
+
+                    ordered_el_ids = []
+                    default_el = elements_map.get("default")
+                    if isinstance(default_el, dict):
+                        for ch in (default_el.get("relationships", {}).get("children", {}).get("data") or []):
+                            if isinstance(ch, dict) and ch.get("id"):
+                                ordered_el_ids.append(str(ch["id"]))
+                    for el_id in elements_map.keys():
+                        el_id_str = str(el_id)
+                        if el_id_str != "default" and el_id_str not in ordered_el_ids:
+                            ordered_el_ids.append(el_id_str)
+
+                    ordered_album_ids = []
+                    ordered_video_ids = []
+
+                    for el_id in ordered_el_ids:
+                        el = elements_map.get(el_id)
+                        if not isinstance(el, dict):
+                            continue
+                        attr = el.get("attributes", {}) or {}
+                        rels = el.get("relationships", {}) or {}
+                        el_title_lower = str(attr.get("name") or attr.get("title") or "").lower()
+                        is_spatial_shelf = any(k in el_title_lower for k in ("空间音频", "atmos", "spatial"))
+
+                        for ref in (rels.get("contents", {}).get("data") or []):
+                            if not isinstance(ref, dict) or not ref.get("id"):
+                                continue
+                            ref_type = ref.get("type")
+                            ref_id = str(ref["id"])
+                            if ref_type == "albums":
+                                ordered_album_ids.append(ref_id)
+                                if is_spatial_shelf:
+                                    spatial_album_ids.add(ref_id)
+                            elif ref_type == "music-videos":
+                                ordered_video_ids.append(ref_id)
+
+                        res_types = attr.get("resourceTypes") or []
+                        room_refs = rels.get("room", {}).get("data") or []
+                        target_rid = str(room_refs[0].get("id")) if room_refs and isinstance(room_refs[0], dict) and room_refs[0].get("id") else ""
+                        if not target_rid and el_id in rooms_map:
+                            target_rid = el_id
+                        if target_rid:
+                            if "albums" in res_types and target_rid not in seen_album_rooms:
+                                seen_album_rooms.add(target_rid)
+                                album_room_ids.append((target_rid, is_spatial_shelf))
+                            if "music-videos" in res_types and target_rid not in seen_video_rooms:
+                                seen_video_rooms.add(target_rid)
+                                video_room_ids.append(target_rid)
+
+                    for rid, r_obj in rooms_map.items():
+                        rid_str = str(rid)
+                        if not isinstance(r_obj, dict):
+                            continue
+                        r_attr = r_obj.get("attributes", {}) or {}
+                        r_types = r_attr.get("resourceTypes") or []
+                        r_title_lower = str(r_attr.get("title") or r_attr.get("name") or "").lower()
+                        is_spatial_room = any(k in r_title_lower for k in ("空间音频", "atmos", "spatial"))
+                        if "albums" in r_types and rid_str not in seen_album_rooms:
+                            seen_album_rooms.add(rid_str)
+                            album_room_ids.append((rid_str, is_spatial_room))
+                        if "music-videos" in r_types and rid_str not in seen_video_rooms:
+                            seen_video_rooms.add(rid_str)
+                            video_room_ids.append(rid_str)
+
+                    for aid in ordered_album_ids:
+                        if aid in seen_album_ids:
+                            continue
+                        seen_album_ids.add(aid)
+                        al = albums_map.get(aid)
+                        if al and al.get("attributes") and al["attributes"].get("name"):
+                            albums_out.append(al)
+                        else:
+                            incomplete_album_ids.append(aid)
+
+                    for aid, al in albums_map.items():
+                        aid_str = str(aid)
+                        if aid_str in seen_album_ids:
+                            continue
+                        if isinstance(al, dict) and al.get("attributes") and al["attributes"].get("name"):
+                            seen_album_ids.add(aid_str)
+                            albums_out.append(al)
+
+                    for vid in ordered_video_ids:
+                        if vid in seen_video_ids:
+                            continue
+                        seen_video_ids.add(vid)
+                        mv = videos_map.get(vid)
+                        if mv and mv.get("attributes") and mv["attributes"].get("name"):
+                            self.music_video_cache[vid] = mv
+                            videos_out.append(mv)
+                        else:
+                            incomplete_video_ids.append(vid)
+
+                    for vid, mv in videos_map.items():
+                        vid_str = str(vid)
+                        if vid_str in seen_video_ids:
+                            continue
+                        if isinstance(mv, dict) and mv.get("attributes") and mv["attributes"].get("name"):
+                            seen_video_ids.add(vid_str)
+                            self.music_video_cache[vid_str] = mv
+                            videos_out.append(mv)
+            except Exception as e:
+                print(f"[流派内容抓取异常] curator={curator_id}: {e}")
+
+            async def fetch_sub_room(rid: str, res_kind: str, is_spatial: bool = False):
+                r_items = []
+                r_inc = []
+                r_seen = set()
+                r_urls = set()
+                r_url = (
+                    f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/rooms/{rid}"
+                    f"?art%5Burl%5D=c%2Cf&extend%5Balbums%5D=artistUrl"
+                    f"&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2CeditorialNotes%2CgenreNames%2CisSingle%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount%2Cupc"
+                    f"&format%5Bresources%5D=map&include%5Balbums%5D=artists%2Ccomposers"
+                    f"&include%5Bmusic-videos%5D=artists"
+                    f"&l={lang}&omit%5Bresource%3Aartists%5D=autos&platform=web"
+                )
+                pages = 0
+                while r_url and pages < 5:
+                    if r_url in r_urls:
+                        break
+                    r_urls.add(r_url)
+                    try:
+                        rr = await client.get(r_url, headers=self.headers)
+                        if rr.status_code != 200:
+                            break
+                        rd = rr.json()
+                        rmap = dict(rd.get("resources", {}).get(res_kind, {}) or {})
+                        r_ord = []
+                        c_rel = {}
+                        if pages == 0:
+                            r_obj = (rd.get("resources", {}).get("rooms", {}) or {}).get(rid, {})
+                            c_rel = r_obj.get("relationships", {}).get("contents", {}) or {}
+                            for ref in (c_rel.get("data") or []):
+                                if isinstance(ref, dict) and ref.get("type") == res_kind and ref.get("id"):
+                                    r_ord.append(str(ref["id"]))
+                        for ref in (rd.get("data") or []):
+                            if isinstance(ref, dict) and ref.get("type") == res_kind and ref.get("id"):
+                                item_id = str(ref["id"])
+                                r_ord.append(item_id)
+                                if ref.get("attributes") and item_id not in rmap:
+                                    rmap[item_id] = ref
+                        for inc in (rd.get("included") or []):
+                            if isinstance(inc, dict) and inc.get("type") == res_kind and inc.get("id") and inc.get("attributes"):
+                                rmap.setdefault(str(inc["id"]), inc)
+                        for item_id in r_ord:
+                            if item_id in r_seen:
+                                continue
+                            r_seen.add(item_id)
+                            obj = rmap.get(item_id)
+                            if obj and obj.get("attributes") and obj["attributes"].get("name"):
+                                r_items.append(obj)
+                            else:
+                                r_inc.append(item_id)
+                        for item_id, obj in rmap.items():
+                            item_s = str(item_id)
+                            if item_s not in r_seen and isinstance(obj, dict) and obj.get("attributes") and obj["attributes"].get("name"):
+                                r_seen.add(item_s)
+                                r_items.append(obj)
+                        nxt = (c_rel.get("next") or c_rel.get("links", {}).get("next", "")) if pages == 0 else (rd.get("next") or rd.get("links", {}).get("next", ""))
+                        if nxt:
+                            nxt_full = nxt if nxt.startswith("http") else f"https://amp-api-edge.music.apple.com{nxt}"
+                            parsed = urllib.parse.urlsplit(nxt_full)
+                            q_dict = dict(urllib.parse.parse_qsl(parsed.query))
+                            q_dict["l"] = lang
+                            q_dict["art[url]"] = "f"
+                            q_dict["format[resources]"] = "map"
+                            q_dict["platform"] = "web"
+                            q_dict["extend[albums]"] = "artistUrl"
+                            q_dict["include[albums]"] = "artists,composers"
+                            q_dict["include[music-videos]"] = "artists"
+                            r_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
+                        else:
+                            r_url = ""
+                        pages += 1
+                    except Exception:
+                        break
+                return res_kind, is_spatial, r_items, r_inc
+
+            sub_tasks = [fetch_sub_room(rid, "albums", is_sp) for rid, is_sp in album_room_ids]
+            sub_tasks.extend(fetch_sub_room(rid, "music-videos", False) for rid in video_room_ids)
+
+            if sub_tasks:
+                sub_results = await asyncio.gather(*sub_tasks, return_exceptions=True)
+                for sr in sub_results:
+                    if isinstance(sr, Exception) or not isinstance(sr, tuple):
+                        continue
+                    res_kind, is_sp, r_items, r_inc = sr
+                    if res_kind == "albums":
+                        for al in r_items:
+                            aid = str(al.get("id", ""))
+                            if aid and is_sp:
+                                spatial_album_ids.add(aid)
+                            if aid and aid not in seen_album_ids:
+                                seen_album_ids.add(aid)
+                                albums_out.append(al)
+                        for aid in r_inc:
+                            if aid and is_sp:
+                                spatial_album_ids.add(aid)
+                            if aid and aid not in seen_album_ids:
+                                seen_album_ids.add(aid)
+                                incomplete_album_ids.append(aid)
+                    else:
+                        for mv in r_items:
+                            vid = str(mv.get("id", ""))
+                            if vid and vid not in seen_video_ids:
+                                seen_video_ids.add(vid)
+                                self.music_video_cache[vid] = mv
+                                videos_out.append(mv)
+                        for vid in r_inc:
+                            if vid and vid not in seen_video_ids:
+                                seen_video_ids.add(vid)
+                                incomplete_video_ids.append(vid)
+
+            if incomplete_album_ids:
+                for i in range(0, len(incomplete_album_ids), 100):
+                    chunk = incomplete_album_ids[i:i + 100]
+                    batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={','.join(chunk)}&include=artists,composers&extend=editorialNotes&l={lang}"
+                    try:
+                        b_resp = await client.get(batch_url, headers=self.headers)
+                        if b_resp.status_code == 200:
+                            for al in (b_resp.json().get("data", []) or []):
+                                if al.get("id") and al.get("attributes"):
+                                    albums_out.append(al)
+                    except Exception:
+                        continue
+
+            if incomplete_video_ids:
+                for i in range(0, len(incomplete_video_ids), 50):
+                    chunk = incomplete_video_ids[i:i + 50]
+                    batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/music-videos?ids={','.join(chunk)}&include=artists&l={lang}"
+                    try:
+                        b_resp = await client.get(batch_url, headers=self.headers)
+                        if b_resp.status_code == 200:
+                            for mv in (b_resp.json().get("data", []) or []):
+                                vid = str(mv.get("id", ""))
+                                if vid and mv.get("attributes"):
+                                    self.music_video_cache[vid] = mv
+                                    videos_out.append(mv)
+                    except Exception:
+                        continue
+
+            missing_traits_map = {
+                str(al.get("id")): al
+                for al in albums_out
+                if al.get("id") and not al.get("attributes", {}).get("audioTraits")
+            }
+            if missing_traits_map:
+                missing_ids = list(missing_traits_map.keys())
+                for i in range(0, len(missing_ids), 50):
+                    chunk = missing_ids[i:i + 50]
+                    batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={','.join(chunk)}&l={lang}"
+                    try:
+                        b_resp = await client.get(batch_url, headers=self.headers)
+                        if b_resp.status_code == 200:
+                            for item in (b_resp.json().get("data", []) or []):
+                                aid = str(item.get("id", ""))
+                                if aid in missing_traits_map:
+                                    item_attr = item.get("attributes", {})
+                                    target_attr = missing_traits_map[aid].setdefault("attributes", {})
+                                    if item_attr.get("audioTraits"):
+                                        target_attr["audioTraits"] = item_attr["audioTraits"]
+                                    if item_attr.get("contentRating") and not target_attr.get("contentRating"):
+                                        target_attr["contentRating"] = item_attr["contentRating"]
+                                    if item_attr.get("genreNames") and not target_attr.get("genreNames"):
+                                        target_attr["genreNames"] = item_attr["genreNames"]
+                    except Exception:
+                        continue
+
+            for al in albums_out:
+                aid = str(al.get("id", ""))
+                attr = al.setdefault("attributes", {})
+                if not attr.get("editorialNotes") and attr.get("plainEditorialNotes"):
+                    attr["editorialNotes"] = attr["plainEditorialNotes"]
+                if aid in spatial_album_ids:
+                    traits = list(attr.get("audioTraits") or [])
+                    if not any("atmos" in str(t).lower() or "spatial" in str(t).lower() for t in traits):
+                        traits.append("atmos")
+                    attr["audioTraits"] = traits
+                artwork = attr.get("artwork")
+                if not artwork or not isinstance(artwork, dict) or not artwork.get("url"):
+                    ed_art = attr.get("editorialArtwork", {})
+                    found_cover = False
+                    for _, v in ed_art.items():
+                        if isinstance(v, dict) and v.get("url"):
+                            attr["artwork"] = v
+                            found_cover = True
+                            break
+                    if not found_cover:
+                        attr["artwork"] = {"url": ""}
+
+            result = {
+                "curator_id": curator_id,
+                "name": genre_name,
+                "cover": genre_cover,
+                "description": genre_desc,
+                "albums": albums_out,
+                "videos": videos_out
+            }
+            if albums_out or videos_out:
+                self.genre_content_cache[cache_key] = result
+            return result
+
+        return await self._dedupe(f"genre_content_{cache_key}", _fetch)
+
+    async def get_genre_albums(self, genre_id_or_name: str) -> list:
+        content = await self.get_genre_content(genre_id_or_name)
+        return content.get("albums", [])
+
+    async def get_genre_songs(self, genre_id_or_name: str, limit: int = 50) -> list:
+        curator_id, fallback_name = await self.resolve_genre_target(genre_id_or_name)
+        if not curator_id:
+            if fallback_name:
+                res = await self.search(fallback_name, limit=min(limit, 25), types="songs")
+                return res.get("songs", [])
+            return []
+
+        cache_key = f"{self.storefront}_{curator_id}"
+        if cache_key in self.genre_songs_cache:
+            return self.genre_songs_cache[cache_key][:limit]
+
+        async def _fetch():
+            if cache_key in self.genre_songs_cache:
+                return self.genre_songs_cache[cache_key]
+
+            sf = self.storefront
+            lang = self._lang_param_for(sf).split(",")[0]
+            client = self._get_http_client()
+            curator_url = (
+                f"https://amp-api.music.apple.com/v1/catalog/{sf}/apple-curators/{curator_id}"
+                f"?format%5Bresources%5D=map&include=grouping%2Cplaylists"
+                f"&include%5Beditorial-elements%5D=children%2Ccontents"
+                f"&include%5Bsongs%5D=artists,albums,composers&l={lang}&platform=web"
+            )
+
+            songs_out = []
+            seen_ids = set()
+            playlist_ids = []
+
+            try:
+                resp = await client.get(curator_url, headers=self.headers)
+                if resp.status_code == 200:
+                    resources = resp.json().get("resources", {}) or {}
+                    songs_map = resources.get("songs", {}) or {}
+                    for sid, s in songs_map.items():
+                        sid_str = str(sid)
+                        if sid_str not in seen_ids and isinstance(s, dict) and s.get("attributes"):
+                            seen_ids.add(sid_str)
+                            songs_out.append(s)
+                    playlists_map = resources.get("playlists", {}) or {}
+                    playlist_ids = [str(pid) for pid in playlists_map.keys() if pid][:2]
+            except Exception:
+                pass
+
+            if len(songs_out) < 50 and playlist_ids:
+                for pid in playlist_ids:
+                    tr_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/playlists/{pid}/tracks"
+                    try:
+                        tr_resp = await client.get(
+                            tr_url,
+                            headers=self.headers,
+                            params={"limit": "50", "include": "artists,albums,composers", "l": lang}
+                        )
+                        if tr_resp.status_code == 200:
+                            for s in (tr_resp.json().get("data", []) or []):
+                                sid = str(s.get("id", ""))
+                                if sid and sid not in seen_ids and s.get("type") == "songs" and s.get("attributes"):
+                                    seen_ids.add(sid)
+                                    songs_out.append(s)
+                    except Exception:
+                        continue
+
+            if songs_out:
+                self.genre_songs_cache[cache_key] = songs_out
+            return songs_out
+
+        res_songs = await self._dedupe(f"genre_songs_{cache_key}", _fetch)
+        return res_songs[:limit]
+
     def _parse_songs(self, data: List[dict]) -> List[dict]:
+        import hashlib
         results = []
         for item in data:
             attr = item.get("attributes", {})
-            results.append({
+            song = {
                 "id": item.get("id"),
                 "name": attr.get("name"),
                 "artist": attr.get("artistName"),
@@ -457,21 +4539,87 @@ class AppleMusicAPI:
                 "trackNumber": attr.get("trackNumber"),
                 "discNumber": attr.get("discNumber"),
                 "releaseDate": attr.get("releaseDate")
-            })
+            }
+            
+            if "hi-res-lossless" in attr.get("audioTraits", []):
+                song["isHiRes"] = True
+                song["hires"] = True
+                
+            if attr.get("contentRating") == "explicit":
+                song["explicit"] = True
+                song["rtng"] = 1
+                song["parentalWarning"] = True
+                song["explicitStatus"] = "e"
+                song["explicitstatus"] = "e"
+                
+            genre_names = attr.get("genreNames")
+            if not genre_names:
+                genre_names = ["Apple Music"]
+                
+            song["genre"] = genre_names[0]
+            song["genres"] = [{"id": self.resolve_genre_id(g), "name": g} for g in genre_names]
+            song["tags"] = {
+                "disctotal": [str(attr.get("discNumber", 1))],
+                "genre": genre_names
+            }
+                
+            work_name = attr.get("workName")
+            composer_name = attr.get("composerName")
+            
+            if work_name and composer_name:
+                song["work"] = f"{work_name} ({composer_name})"
+            elif work_name:
+                song["work"] = work_name
+                
+            if composer_name:
+                song["composer"] = composer_name
+            if attr.get("movementName"):
+                song["movement"] = attr.get("movementName")
+            if attr.get("isrc"):
+                song["isrc"] = attr.get("isrc")
+            if attr.get("upc"):
+                song["upc"] = attr.get("upc")
+                
+            results.append(song)
         return results
 
     def _parse_albums(self, data: List[dict]) -> List[dict]:
+        import hashlib
         results = []
         for item in data:
             attr = item.get("attributes", {})
-            results.append({
+            album = {
                 "id": item.get("id"),
                 "name": attr.get("name"),
                 "artist": attr.get("artistName"),
                 "coverArt": self._format_artwork(attr.get("artwork", {}).get("url", "")),
                 "year": attr.get("releaseDate", "")[:4],
                 "trackCount": attr.get("trackCount")
-            })
+            }
+            
+            if "hi-res-lossless" in attr.get("audioTraits", []):
+                album["isHiRes"] = True
+                album["hires"] = True
+                
+            if attr.get("contentRating") == "explicit":
+                album["explicit"] = True
+                album["rtng"] = 1
+                album["parentalWarning"] = True
+                album["explicitStatus"] = "e"
+                album["explicitstatus"] = "e"
+                
+            genre_names = attr.get("genreNames")
+            if not genre_names:
+                genre_names = ["Apple Music"]
+                
+            album["genre"] = genre_names[0]
+            album["genres"] = [{"id": self.resolve_genre_id(g), "name": g} for g in genre_names]
+            album["tags"] = {
+                "disctotal": ["1"],
+                "genre": genre_names
+            }
+                
+            results.append(album)
         return results
 
     def _parse_artists(self, data: List[dict]) -> List[dict]:
@@ -487,39 +4635,738 @@ class AppleMusicAPI:
         return results
 
     def _convert_time(self, time_str: str) -> str:
-        """将 Apple 的 00:00:00.000 或 0.00s 转换为 [mm:ss.xx] LRC 标准格式"""
-        time_str = time_str.replace("s", "")
+        secs = self._parse_time_seconds(time_str)
+        if secs is not None:
+            return self._format_line_time(secs)
+        return "[00:00.00]"
+
+class AmWasmDecryptor:
+    MAX_TEMPLATES = 16
+
+    def __init__(self):
+        self.wasm_path = "hook.wasm" if os.path.exists("hook.wasm") else os.path.join("assets", "hook.wasm")
+        self.engine = wasmtime.Engine()
+        self.module = None
+        self.store = None
+        self.exports = None
+        self.templates = {}
+
+    def _ensure_loaded(self):
+        if self.exports is not None:
+            return
+        if not os.path.exists(self.wasm_path):
+            raise RuntimeError(f"找不到解密核心文件: {self.wasm_path}")
+        self.module = wasmtime.Module.from_file(self.engine, self.wasm_path)
+        self.store = wasmtime.Store(self.engine)
+        instance = wasmtime.Instance(self.store, self.module, [])
+        self.exports = instance.exports(self.store)
+        self.templates.clear()
+
+    def _last_error(self):
+        err_ptr = self.exports["hook_error_ptr"](self.store)
+        err_len = self.exports["hook_error_len"](self.store)
+        raw = self.exports["memory"].read(self.store, err_ptr, err_ptr + err_len)
+        return bytes(raw).decode("utf-8", errors="replace")
+
+    def _in_wasm(self, data: bytes, fn):
+        length = len(data)
+        ptr = self.exports["hook_alloc"](self.store, length)
         try:
-            if ":" in time_str:
-                parts = time_str.split(":")
-                s = float(parts[-1])
-                m = float(parts[-2])
-                if len(parts) > 2:
-                    m += float(parts[-3]) * 60 
+            self.exports["memory"].write(self.store, data, ptr)
+            fn(ptr, length)
+            return bytes(self.exports["memory"].read(self.store, ptr, ptr + length))
+        finally:
+            self.exports["hook_free"](self.store, ptr, length)
+
+    def _get_template_handle(self, key: str, template_json):
+        if key == "fixed":
+            return self.exports["hook_fixed_template"](self.store)
+        if key in self.templates:
+            return self.templates[key]
+        if not template_json:
+            raise RuntimeError("缺少解密模板 JSON")
+
+        if isinstance(template_json, dict):
+            template_json = json.dumps(template_json)
+        json_bytes = str(template_json).encode("utf-8")
+        handle_box = [0]
+
+        def _load(ptr, length):
+            handle_box[0] = self.exports["hook_template_load"](self.store, ptr, length)
+
+        self._in_wasm(json_bytes, _load)
+        handle = handle_box[0]
+        if not handle:
+            raise RuntimeError(f"解析解密模板失败: {self._last_error()}")
+
+        self.templates[key] = handle
+        if max(len(self.templates), self.MAX_TEMPLATES) != self.MAX_TEMPLATES:
+            old_key = next(iter(self.templates))
+            old_handle = self.templates.pop(old_key)
+            self.exports["hook_template_free"](self.store, old_handle)
+        return handle
+
+    def patch_init(self, buf: bytes):
+        with WASM_LOCK:
+            self._ensure_loaded()
+            try:
+                return self._in_wasm(buf, lambda ptr, length: self.exports["hook_patch_init"](self.store, ptr, length))
+            except wasmtime.WasmtimeError:
+                self.exports = None
+                raise
+
+    def decrypt_fragment(self, buf: bytes, key, template_json, init_bytes=None):
+        with WASM_LOCK:
+            self._ensure_loaded()
+            try:
+                handle = self._get_template_handle(key, template_json) if key else 0
+
+                def _process(ptr, length):
+                    if handle:
+                        ok = self.exports["hook_decrypt_fragment"](self.store, handle, ptr, length)
+                        if not ok:
+                            raise RuntimeError(f"解密分片失败: {self._last_error()}")
+                    if init_bytes:
+                        def _repair(init_ptr, init_len):
+                            ok_alac = self.exports["hook_repair_alac"](self.store, ptr, length, init_ptr, init_len)
+                            if not ok_alac:
+                                raise RuntimeError(f"修复 ALAC 失败: {self._last_error()}")
+                        self._in_wasm(init_bytes, _repair)
+
+                return self._in_wasm(buf, _process)
+            except wasmtime.WasmtimeError:
+                self.exports = None
+                raise
+
+
+class AppleStreamEngine:
+    def __init__(self, api: AppleMusicAPI):
+        self.api = api
+        self.wasm = AmWasmDecryptor()
+        self.track_cache = TTLCache(maxsize=256, ttl=600)
+        self.template_cache = TTLCache(maxsize=512, ttl=1800)
+        self.init_cache = LRUCache(maxsize=256)
+        self.mv_meta_cache = TTLCache(maxsize=128, ttl=600)
+
+    def is_track_atmos(self, song_id: str) -> bool:
+        sid = str(song_id or "").strip()
+        if sid:
+            pref_key = f"{sid}_{STREAM_QUALITY}"
+            if pref_key in self.track_cache:
+                codecs = str((self.track_cache[pref_key] or {}).get("codecs", "")).lower()
+                if codecs:
+                    return codecs in ("ec-3", "ec3", "ac-4")
+            prefix = f"{sid}_"
+            for key, info in reversed(list(self.track_cache.items())):
+                if key == sid or key.startswith(prefix) or key.startswith(f"mv_{prefix}"):
+                    codecs = str((info or {}).get("codecs", "")).lower()
+                    if codecs:
+                        return codecs in ("ec-3", "ec3", "ac-4")
+        return STREAM_QUALITY == "atmos"
+
+    @staticmethod
+    def is_fake_skd(skd_str: str):
+        if not skd_str:
+            return True
+        u = skd_str.upper()
+        return "P000000" in u or "/S1/" in u
+
+    def check_m3u8_from_wrapper(self, adam_id: str):
+        adam_str = str(adam_id).strip()
+        adam_bytes = adam_str.encode("utf-8")
+        if not adam_bytes:
+            return ""
+
+        with M3U_LOCK:
+            s = None
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                s.settimeout(60.0)
+                s.connect((WRAPPER_HOST, WRAPPER_PORT))
+
+                payload = b"M3U:" + bytes([len(adam_bytes)]) + adam_bytes
+                s.sendall(payload)
+
+                resp = b""
+                while True:
+                    try:
+                        chunk = s.recv(4096)
+                        if not chunk:
+                            break
+                        resp += chunk
+                        if b"\n" in resp:
+                            break
+                    except socket.timeout:
+                        break
+                s.close()
+                s = None
+
+                m3u8_text = resp.decode("utf-8", errors="ignore").strip()
+                if not m3u8_text or m3u8_text.lower() == "none":
+                    return ""
+
+                for part in m3u8_text.split():
+                    if part.startswith("http") and ".m3u8" in part:
+                        return part.strip("\"'")
+                return m3u8_text if ".m3u8" in m3u8_text else ""
+            except Exception as e:
+                if s:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+                print(f"⚠️ [M3U8 WARN] Wrapper M3U 请求异常 (ID={adam_id}): {e}")
+                return ""
+
+    def fetch_key_from_wrapper(self, adam_id: str, skd_uri: str):
+        cache_key = f"{adam_id}_{skd_uri}"
+        if cache_key in self.template_cache:
+            return self.template_cache[cache_key]
+
+        def _query(q_str: str):
+            s = None
+            try:
+                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                s.settimeout(60.0)
+                s.connect((WRAPPER_HOST, WRAPPER_PORT))
+                req_str = f"KEY:GET /?{q_str} HTTP/1.1\r\nHost: 127.0.0.1:wrapper\r\nConnection: close\r\n\r\n"
+                s.sendall(req_str.encode("utf-8"))
+                resp = b""
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+                if b"\r\n\r\n" in resp:
+                    header, body = resp.split(b"\r\n\r\n", 1)
+                    status_line = header.split(b"\r\n")[0].decode("utf-8", errors="ignore")
+                    status_code = int(status_line.split(" ")[1])
+                    if status_code == 200:
+                        data = json.loads(body.decode("utf-8", errors="ignore"))
+                        out_data = data.get("data", data) if isinstance(data, dict) else data
+                        return 200, json.dumps(out_data) if isinstance(out_data, dict) else str(out_data)
+                    return status_code, body.decode("utf-8", errors="ignore")
+            except Exception as e:
+                return 502, str(e)
+            finally:
+                if s:
+                    try:
+                        s.close()
+                    except Exception:
+                        pass
+            return 502, "Unknown Error"
+
+        clean_query = f"adamId={urllib.parse.quote(str(adam_id))}&uri={urllib.parse.quote(skd_uri, safe='')}"
+        code, res_text = _query(clean_query)
+        if code != 200 and skd_uri:
+            m_pid = re.search(r"/[pP](\d+)/", skd_uri)
+            if m_pid and m_pid.group(1) != str(adam_id) and m_pid.group(1) != "000000000":
+                alt_query = f"adamId={m_pid.group(1)}&uri={urllib.parse.quote(skd_uri, safe='')}"
+                code, res_text = _query(alt_query)
+
+        if code != 200:
+            raise RuntimeError(f"Wrapper KEY 协议返回错误 ({code}): {res_text}")
+
+        self.template_cache[cache_key] = res_text
+        return res_text
+
+    async def get_skd_from_stream(self, stream_url: str, client: httpx.AsyncClient):
+        try:
+            resp = await client.get(stream_url, headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+                "Origin": "https://music.apple.com",
+                "Accept": "*/*"
+            })
+            matches = re.findall(r'URI="(skd://[^"]+)"', resp.text)
+            for skd in matches:
+                if not self.is_fake_skd(skd):
+                    return skd
+        except Exception as e:
+            print(f"⚠️ [WARN] 提取子流 skd:// 失败: {e}")
+        return ""
+
+    async def _parse_master_and_pick(self, master_text: str, master_url: str, prefer_quality: str, client: httpx.AsyncClient):
+        lines = [l.strip() for l in master_text.splitlines() if l.strip()]
+        skd_uri = ""
+        for sm in re.findall(r'#EXT-X-SESSION-KEY:.*?URI="(skd://[^"]+)"', master_text):
+            if not self.is_fake_skd(sm):
+                skd_uri = sm
+                break
+
+        group_codecs = {}
+        for line in lines:
+            if line.startswith("#EXT-X-STREAM-INF:"):
+                gm = re.search(r'AUDIO="([^"]+)"', line)
+                cm = re.search(r'CODECS="([^"]+)"', line)
+                if gm and cm:
+                    for c in cm.group(1).split(","):
+                        c_clean = c.strip()
+                        if re.match(r'^(mp4a|ac-3|ec-3|ac-4|alac)', c_clean, re.I):
+                            group_codecs.setdefault(gm.group(1), c_clean.lower())
+                            break
+
+        variants = []
+        total_lines = len(lines)
+        for idx, line in enumerate(lines):
+            if line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line and 'URI="' in line:
+                um = re.search(r'URI="([^"]+)"', line)
+                if not um:
+                    continue
+                stream_url = urllib.parse.urljoin(master_url, um.group(1))
+                gm = re.search(r'GROUP-ID="([^"]+)"', line)
+                group_id = gm.group(1) if gm else ""
+                chm = re.search(r'CHANNELS="([^"]+)"', line)
+                channels = (chm.group(1) if chm else "").lower()
+                gid_lower = group_id.lower()
+                raw_codec = group_codecs.get(group_id, "")
+                if not raw_codec:
+                    if "joc" in channels or "atmos" in gid_lower or "ec-3" in gid_lower or "ec3" in gid_lower:
+                        raw_codec = "ec-3"
+                    elif "ac-3" in gid_lower or "ac3" in gid_lower:
+                        raw_codec = "ac-3"
+                    else:
+                        raw_codec = "mp4a.40.2"
+                bm = re.search(r'-(\d+)$', group_id)
+                bw = int(bm.group(1)) * 1000 if bm else (768000 if raw_codec == "ec-3" else 256000)
+                variants.append({
+                    "codecs": raw_codec.lower(),
+                    "bandwidth": bw,
+                    "sampleRate": 48000,
+                    "bitDepth": 16,
+                    "streamUrl": stream_url,
+                    "priority": bw
+                })
+                continue
+
+            if line.startswith("#EXT-X-STREAM-INF:") and idx + 1 != total_lines:
+                if "RESOLUTION=" in line:
+                    continue
+                nxt = lines[idx + 1]
+                if nxt.startswith("#"):
+                    continue
+                stream_url = urllib.parse.urljoin(master_url, nxt)
+                cm = re.search(r'CODECS="([^"]+)"', line)
+                codecs = cm.group(1) if cm else "mp4a.40.2"
+                bm = re.search(r'(?:^|,)\s*BANDWIDTH=(\d+)', line) or re.search(r'AVERAGE-BANDWIDTH=(\d+)', line)
+                bw = int(bm.group(1)) if bm else 0
+                sr = re.search(r"AUDIO-SAMPLERATE=(\d+)", line)
+                bd = re.search(r"AUDIO-BITDEPTH=(\d+)", line)
+                sr_val = int(sr.group(1)) if sr else 0
+                bd_val = int(bd.group(1)) if bd else 0
+
+                aud_m = re.search(r'AUDIO="([^"]+)"', line)
+                if aud_m:
+                    a_parts = aud_m.group(1).split("-")
+                    if len(a_parts) in (3, 4, 5, 6) and a_parts[-1].isdigit() and a_parts[-2].isdigit():
+                        if not sr_val:
+                            sr_val = int(a_parts[-2])
+                        if not bd_val:
+                            bd_val = int(a_parts[-1])
+
+                if not sr_val or not bd_val:
+                    combined = line + " " + nxt
+                    m_sr = re.search(r'(192000|176400|96000|88200|48000|44100)', combined)
+                    if m_sr and not sr_val:
+                        sr_val = int(m_sr.group(1))
+                    m_bd = re.search(r'(?:[-_/]|AUDIO="[^"]*?)(24|16)(?:[-_/."]|$)', combined)
+                    if m_bd and not bd_val:
+                        bd_val = int(m_bd.group(1))
+
+                lc = codecs.lower()
+                priority = (200000000 + (bd_val * 10000000) + (sr_val * 100) + (bw // 1000)) if lc == "alac" else bw
+                variants.append({
+                    "codecs": lc,
+                    "bandwidth": bw,
+                    "sampleRate": sr_val,
+                    "bitDepth": bd_val,
+                    "streamUrl": stream_url,
+                    "priority": priority
+                })
+
+        if not variants:
+            raise RuntimeError("Master M3U8 中未找到可用的音轨")
+
+        variants.sort(key=lambda x: x["priority"], reverse=True)
+        atmos_vars = [v for v in variants if v["codecs"] in ("ec-3", "ec3", "ac-4")]
+        alac_vars = [v for v in variants if v["codecs"] == "alac"]
+        hires_vars = [v for v in alac_vars if v["sampleRate"] > 48000 or v["bitDepth"] > 16]
+        lossless_vars = [v for v in alac_vars if v["sampleRate"] <= 48000 and v["bitDepth"] <= 16]
+        aac_vars = [v for v in variants if v["codecs"] not in ("alac", "ec-3", "ec3", "ac-4")]
+
+        def get_variant_for_quality(q):
+            if q == "atmos" and atmos_vars:
+                return atmos_vars[0]
+            if q == "hi-res-lossless" and hires_vars:
+                return hires_vars[0]
+            if q == "hi-res-lossless" and alac_vars:
+                return alac_vars[0]
+            if q == "lossless" and lossless_vars:
+                return lossless_vars[0]
+            if q == "lossless" and alac_vars:
+                return alac_vars[-1]
+            if q in ("aac", "lossy-stereo") and aac_vars:
+                return aac_vars[0]
+            return None
+
+        picked = get_variant_for_quality(prefer_quality)
+        if not picked and FALLBACK_QUALITY:
+            picked = get_variant_for_quality(FALLBACK_QUALITY)
+        if not picked:
+            if alac_vars:
+                picked = alac_vars[0]
+            elif aac_vars:
+                picked = aac_vars[0]
             else:
-                total_seconds = float(time_str)
-                m = total_seconds // 60
-                s = total_seconds % 60
-            return f"[{int(m):02d}:{s:05.2f}]"
-        except:
-            return "[00:00.00]"
+                picked = variants[0]
 
-def _get_default_storefront(default_sf: str = "cn") -> str:
-    import os
-    try:
-        import yaml
-        config_path = "config.yaml" 
-        if os.path.exists(config_path):
-            with open(config_path, 'r', encoding='utf-8') as f:
-                config = yaml.safe_load(f)
-                accounts = config.get('accounts', [])
-                if accounts and isinstance(accounts, list) and len(accounts) > 0:
-                    sf = accounts[0].get('storefront')
-                    if sf:
-                        return sf.strip().lower()
-    except Exception as e:
-        print(f"⚠️ 读取 config.yaml 提取 storefront 失败，回退到默认区域 {default_sf}: {e}")
-        
-    return default_sf
+        if not skd_uri:
+            skd_uri = await self.get_skd_from_stream(picked["streamUrl"], client)
 
-apple_api = AppleMusicAPI(storefront=_get_default_storefront())
+        picked["skdUri"] = skd_uri
+        return picked
+
+    def _parse_media_playlist(self, text: str, playlist_url: str, fallback_adam_id: str, fallback_skd: str):
+        file_name = urllib.parse.urlparse(playlist_url).path.rsplit("/", 1)[-1]
+        m_adam = re.search(r"_A(\d+)_", file_name)
+        adam_id = m_adam.group(1) if m_adam else str(fallback_adam_id)
+
+        init_seg = None
+        key_uri = None
+        current_key = None
+        duration = 0.0
+        pending_duration = 0.0
+        pending_range = None
+        next_offset = 0
+        segments = []
+        is_multi_file = False
+
+        def _byterange(val: str, default_off: int):
+            parts = val.replace('"', '').strip().split("@")
+            length = int(parts[0])
+            start = int(parts[1]) if len(parts) != 1 else default_off
+            return start, start + length - 1
+
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith("#EXT-X-KEY:"):
+                if 'URI="data:' in line or "com.microsoft.playready" in line or "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" in line:
+                    continue
+                m_method = re.search(r"METHOD=([^,]+)", line)
+                m_uri = re.search(r'URI="([^"]+)"', line)
+                method = m_method.group(1) if m_method else ""
+                uri = m_uri.group(1) if m_uri else ""
+                current_key = None if (method == "NONE" or not uri) else uri
+                if current_key and not self.is_fake_skd(current_key) and not key_uri:
+                    key_uri = current_key
+            elif line.startswith("#EXT-X-MAP:"):
+                m_uri = re.search(r'URI="([^"]+)"', line)
+                m_rng = re.search(r'BYTERANGE="([^"]+)"', line)
+                if not m_uri:
+                    raise RuntimeError("子流 M3U8 缺少有效的 #EXT-X-MAP")
+                init_url = urllib.parse.urljoin(playlist_url, m_uri.group(1))
+                if m_rng:
+                    start, end = _byterange(m_rng.group(1), 0)
+                    init_seg = {
+                        "url": init_url,
+                        "start": start,
+                        "end": end,
+                        "init": True
+                    }
+                    next_offset = end + 1
+                else:
+                    is_multi_file = True
+                    init_seg = {
+                        "url": init_url,
+                        "start": None,
+                        "end": None,
+                        "init": True
+                    }
+            elif line.startswith("#EXTINF:"):
+                try:
+                    pending_duration = float(line[8:].split(",")[0])
+                except Exception:
+                    pending_duration = 0.0
+            elif line.startswith("#EXT-X-BYTERANGE:"):
+                start, end = _byterange(line[17:], next_offset)
+                next_offset = end + 1
+                pending_range = (start, end)
+            elif not line.startswith("#"):
+                seg_url = urllib.parse.urljoin(playlist_url, line)
+                if current_key == FIXED_KEY_URI or self.is_fake_skd(current_key or ""):
+                    seg_key = "fixed" if current_key else None
+                else:
+                    seg_key = "track"
+                if pending_range is not None:
+                    start, end = pending_range
+                    pending_range = None
+                else:
+                    is_multi_file = True
+                    start, end = None, None
+                if init_seg and seg_url != init_seg["url"]:
+                    is_multi_file = True
+                segments.append({
+                    "url": seg_url,
+                    "start": start,
+                    "end": end,
+                    "time": duration,
+                    "duration": pending_duration,
+                    "key": seg_key
+                })
+                duration += pending_duration
+                pending_duration = 0.0
+
+        if not key_uri and fallback_skd:
+            key_uri = fallback_skd
+            for seg in segments:
+                if seg["key"] is None:
+                    seg["key"] = "track"
+
+        if not init_seg or not segments:
+            raise RuntimeError("M3U8 子流未包含有效分片")
+
+        total_size = (segments[-1]["end"] + 1) if segments[-1]["end"] is not None else 0
+        return {
+            "url": init_seg["url"],
+            "adamId": adam_id,
+            "keyUri": key_uri,
+            "init": init_seg,
+            "segments": segments,
+            "duration": duration,
+            "size": total_size,
+            "isMultiFile": is_multi_file
+        }
+
+    async def resolve_track(self, song_id: str, prefer_quality: str = "lossless", is_video: bool = False):
+        cache_key = f"{'mv_' if is_video else ''}{song_id}_{prefer_quality}"
+        if cache_key in self.track_cache:
+            return self.track_cache[cache_key]
+
+        headers = dict(self.api.headers)
+        mu_token = await asyncio.to_thread(self.api._get_media_user_token, self.api.storefront)
+        if mu_token:
+            headers["Media-User-Token"] = mu_token
+
+        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
+            master_url = ""
+            master_text = ""
+
+            if is_video:
+                mv_meta = await self.get_mv_metadata(song_id)
+                master_url = mv_meta.get("masterUrl", "")
+                master_text = mv_meta.get("masterBody", "")
+
+            if not master_url and prefer_quality in ("hi-res-lossless", "lossless", "atmos"):
+                master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, song_id)
+
+            if not master_url:
+                regions_to_check = []
+                if self.api.storefront not in STOREFRONT_REGIONS:
+                    regions_to_check.append(self.api.storefront)
+                regions_to_check.extend(STOREFRONT_REGIONS)
+                for sf in regions_to_check:
+                    api_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/songs/{song_id}?extend=extendedAssetUrls"
+                    try:
+                        resp = await client.get(api_url, headers=headers)
+                        if resp.status_code == 200:
+                            data = resp.json().get("data", [])
+                            if data:
+                                master_url = data[0].get("attributes", {}).get("extendedAssetUrls", {}).get("enhancedHls", "")
+                                if master_url:
+                                    break
+                    except Exception:
+                        continue
+
+            if not master_url:
+                master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, song_id)
+            if not master_url:
+                raise RuntimeError(f"无法获取曲目 {song_id} 的 HLS 播放列表")
+
+            if not master_text:
+                m_resp = await client.get(master_url)
+                m_resp.raise_for_status()
+                master_text = m_resp.text
+            picked = await self._parse_master_and_pick(master_text, master_url, prefer_quality, client)
+
+            sub_resp = await client.get(picked["streamUrl"])
+            sub_resp.raise_for_status()
+            playlist = self._parse_media_playlist(sub_resp.text, picked["streamUrl"], song_id, picked["skdUri"])
+            playlist["codecs"] = picked["codecs"]
+            playlist["sampleRate"] = picked["sampleRate"]
+            playlist["bitDepth"] = picked["bitDepth"]
+            playlist["streamUrl"] = picked["streamUrl"]
+
+            self.track_cache[cache_key] = playlist
+            return playlist
+
+    async def _fetch_range_bytes(self, client: httpx.AsyncClient, url: str, start: Optional[int], end: Optional[int]):
+        has_range = start is not None and end is not None
+        length = (end - start + 1) if has_range else 0
+        for attempt in range(4):
+            try:
+                headers = {"User-Agent": "Mozilla/5.0"}
+                if has_range:
+                    headers["Range"] = f"bytes={start}-{end}"
+                resp = await client.get(url, headers=headers)
+                resp.raise_for_status()
+                buf = resp.content
+                if has_range and resp.status_code == 200 and max(len(buf), length) != length:
+                    buf = buf[start : end + 1]
+                return buf
+            except Exception:
+                if attempt == 3:
+                    raise
+                await asyncio.sleep(0.4 * (2 ** attempt))
+
+    async def get_patched_init(self, track_info: dict, client: httpx.AsyncClient):
+        cache_key = f"{track_info['url']}_{track_info['init']['start']}_{track_info['init']['end']}"
+        if cache_key in self.init_cache:
+            return self.init_cache[cache_key]
+        raw_init = await self._fetch_range_bytes(client, track_info["url"], track_info["init"]["start"], track_info["init"]["end"])
+        patched = await asyncio.to_thread(self.wasm.patch_init, raw_init)
+        self.init_cache[cache_key] = patched
+        return patched
+
+    async def decrypt_segment(self, track_info: dict, seg: dict, patched_init: bytes, client: httpx.AsyncClient):
+        seg_url = seg.get("url") or track_info["url"]
+        raw_seg = await self._fetch_range_bytes(client, seg_url, seg["start"], seg["end"])
+        seg_key = seg["key"]
+        if not seg_key:
+            return raw_seg
+
+        key_id = "fixed" if seg_key == "fixed" else track_info["keyUri"]
+        template_json = None
+        if seg_key == "track":
+            template_json = await asyncio.to_thread(self.fetch_key_from_wrapper, track_info["adamId"], track_info["keyUri"])
+
+        repair_init = patched_init if track_info.get("codecs") == "alac" else None
+        return await asyncio.to_thread(self.wasm.decrypt_fragment, raw_seg, key_id, template_json, repair_init)
+
+    async def get_stream_metadata(self, song_id: str, prefer_quality: str = "lossless", force_refresh: bool = False, is_video: bool = False):
+        cache_key = f"{'mv_' if is_video else ''}{song_id}_{prefer_quality}"
+        if force_refresh:
+            self.track_cache.pop(cache_key, None)
+
+        track_info = await self.resolve_track(song_id, prefer_quality=prefer_quality, is_video=is_video)
+        if track_info.get("isMultiFile"):
+            raise RuntimeError("多文件分片流不支持字节区间元数据，回退至服务端直出")
+        need_track_key = any(seg.get("key") == "track" for seg in track_info.get("segments", []))
+        template_json = None
+        if need_track_key and track_info.get("keyUri"):
+            if force_refresh:
+                self.template_cache.pop(f"{track_info['adamId']}_{track_info['keyUri']}", None)
+            template_json = await asyncio.to_thread(
+                self.fetch_key_from_wrapper,
+                track_info["adamId"],
+                track_info["keyUri"]
+            )
+
+        return {
+            "songId": str(song_id),
+            "adamId": track_info["adamId"],
+            "url": track_info["url"],
+            "codecs": track_info.get("codecs", ""),
+            "sampleRate": track_info.get("sampleRate", 0),
+            "bitDepth": track_info.get("bitDepth", 0),
+            "duration": track_info.get("duration", 0.0),
+            "size": track_info.get("size", 0),
+            "keyUri": track_info.get("keyUri") or "",
+            "template": template_json,
+            "init": {
+                "url": track_info["init"]["url"],
+                "start": track_info["init"]["start"],
+                "end": track_info["init"]["end"]
+            },
+            "segments": track_info["segments"]
+        }
+
+    def _build_mv_webplayback_headers(self, mu_token: str) -> dict:
+        headers = dict(self.api.headers)
+        headers["Referer"] = "https://music.apple.com/"
+        headers["Content-Type"] = "application/json"
+        if mu_token:
+            headers["Media-User-Token"] = mu_token
+            headers["Music-User-Token"] = mu_token
+        return headers
+
+    async def get_mv_metadata(self, video_id: str, force_refresh: bool = False):
+        vid = str(video_id).strip()
+        if not force_refresh and vid in self.mv_meta_cache:
+            return self.mv_meta_cache[vid]
+
+        mu_token = await asyncio.to_thread(self.api._get_media_user_token, self.api.storefront)
+        headers = self._build_mv_webplayback_headers(mu_token)
+        master_url = ""
+
+        async with self.api._build_worker_client(timeout=20.0) as client:
+            if mu_token:
+                try:
+                    resp = await client.post(
+                        "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/webPlayback",
+                        headers=headers,
+                        json={"salableAdamId": vid}
+                    )
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        song_list = data.get("songList") or []
+                        if song_list and isinstance(song_list[0], dict):
+                            item = song_list[0]
+                            master_url = str(item.get("hls-playlist-url") or "").strip()
+                            if not master_url:
+                                for asset in (item.get("assets") or []):
+                                    cand_url = str(asset.get("URL") or "").strip()
+                                    if cand_url and ".m3u8" in cand_url:
+                                        master_url = cand_url
+                                        break
+                except Exception as e:
+                    print(f"⚠️ [MV Meta] webPlayback 请求失败 (ID={vid}): {e}")
+
+            if not master_url:
+                master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, vid)
+
+            if not master_url:
+                raise RuntimeError(f"无法获取 MV {vid} 的 HLS Master 播放列表")
+
+            m_resp = await client.get(master_url, headers={"User-Agent": "Mozilla/5.0"})
+            m_resp.raise_for_status()
+            result = {
+                "songId": vid,
+                "masterUrl": master_url,
+                "masterBody": m_resp.text
+            }
+            self.mv_meta_cache[vid] = result
+            return result
+
+    async def acquire_mv_license(self, adam_id: str, uri: str, challenge: str):
+        mu_token = await asyncio.to_thread(self.api._get_media_user_token, self.api.storefront)
+        if not mu_token:
+            raise RuntimeError("缺少 Media-User-Token，无法获取 MV PlayReady License")
+
+        headers = self._build_mv_webplayback_headers(mu_token)
+        payload = {
+            "adamId": str(adam_id),
+            "challenge": challenge,
+            "isLibrary": False,
+            "key-system": "com.microsoft.playready",
+            "uri": uri,
+            "user-initiated": True
+        }
+
+        async with self.api._build_worker_client(timeout=20.0) as client:
+            resp = await client.post(
+                "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+                headers=headers,
+                json=payload
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            lic = data.get("license")
+            if not lic:
+                raise RuntimeError(f"Apple 未返回有效 MV License: status={data.get('status')}")
+            return {"license": lic}
+
+
+apple_api = AppleMusicAPI()
+stream_engine = AppleStreamEngine(apple_api)
