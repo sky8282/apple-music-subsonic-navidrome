@@ -1,0 +1,45 @@
+def __init__(self, storefront: str = "cn"):
+        self.storefront = storefront
+        self.base_url = "https://api.music.apple.com/v1"
+        self.token_cache_file = "apple_token_cache.json"
+        self.token = ""
+        self.token_expires = 0
+        
+        self.lyric_cache = LRUCache(maxsize=100)
+        
+        self.data_cache_file = "data_cache.json"
+        self.data_cache_lock = asyncio.Lock()
+        
+        self._ensure_valid_token()
+
+    async def _read_file_cache(self, key: str, ttl_seconds: int):
+        async with self.data_cache_lock:
+            if not os.path.exists(self.data_cache_file):
+                return None
+            try:
+                with open(self.data_cache_file, "r", encoding="utf-8") as f:
+                    cache_db = json.load(f)
+                cached_item = cache_db.get(key)
+                if cached_item and (time.time() - cached_item.get("time", 0) < ttl_seconds):
+                    return cached_item.get("data")
+            except Exception:
+                pass
+        return None
+
+    async def _write_file_cache(self, key: str, data: Any):
+        async with self.data_cache_lock:
+            cache_db = {}
+            if os.path.exists(self.data_cache_file):
+                try:
+                    with open(self.data_cache_file, "r", encoding="utf-8") as f:
+                        cache_db = json.load(f)
+                except Exception:
+                    pass
+                
+            cache_db[key] = {"data": data, "time": time.time()}
+            
+            try:
+                with open(self.data_cache_file, "w", encoding="utf-8") as f:
+                    json.dump(cache_db, f, ensure_ascii=False)
+            except Exception as e:
+                print(f"⚠️ [Cache] 写入 data_cache.json 失败: {e}")
