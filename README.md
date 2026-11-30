@@ -103,60 +103,55 @@ last.fm 需要在config.ymal里填入 3 个 key
 flowchart TD
     %% 核心节点定义
     Client["💻 📱 第三方播放器如:<br>💻: Feishin <br>📱: ds one<br>📱: 箭头音乐"]
-    Bridge["🖥️ FastAPI 桥接服务<br>"]
-    
+    Bridge["🖥️ FastAPI 桥接服务"]
+
     %% 鉴权判定中心
     Auth{{"🛡️ 校验 user.txt<br>账号密码 与 Bearer Token"}}
     Router{"🔀 路由分发"}
-    401["⛔ 返回 401 Unauthorized<br>拒绝访问"]
-    
+    Unauthorized["⛔ 返回 401 Unauthorized<br>拒绝访问"]
+
     %% 元数据节点
     API["🍎 Apple Music API<br>(携带自动续期 Token)"]
     Spider["🕸️ 网页脱壳引擎<br>使用 CN / US 区域<br>抓取艺人介绍与相关艺人"]
     Format["🧩 解析并重组为<br>Subsonic / Navidrome 格式"]
-    
+
     %% 流媒体节点
     Stream["🌊 流媒体处理中心<br>(进入 Semaphore 并发锁)"]
     Downloader["⚙️ Downloader<br>(二进制可执行文件)<br>或<br>(go run main.go)"]
     Temp["📁 写入 ./temp_cache 目录<br>(生成对应的 .m4a)"]
     Clean["🗑️ 3分钟后自动销毁文件<br>保护服务器硬盘存储"]
 
-    %% --- 鉴权分支 ---
-    Client -->|"(Subsonic / Navidrome)<br>请求"| Bridge
+    %% 鉴权分支
+    Client -->|"Subsonic / Navidrome 请求"| Bridge
     Bridge -->|"1. 拦截请求"| Auth
-    Auth -->|"❌ 失败"| 401
+    Auth -->|"❌ 失败"| Unauthorized
     Auth -->|"✅ 成功"| Router
 
-    %% --- 元数据分支 ---
+    %% 元数据分支
     Router -->|"2. 元数据请求<br>(专辑/歌手/相关艺人)"| API
     API -->|"❌ 触发国区阉割 / 404"| Spider
     API -->|"✅ 正常返回"| Format
     Spider --> Format
     Format --> Client
 
-    %% --- 音频播放分支 ---
+    %% 音频播放分支
     Router -->|"3. 播放请求<br>(/rest/stream)"| Stream
-    Stream -->|"挂起当前 Python 线程<br>唤起进程"|"下载 + 解密"| Temp
-    
+    Stream -->|"挂起当前 Python 线程<br>唤起进程"| Downloader
+    Downloader -->|"下载 + 解密"| Temp
     Temp -->|"▶️ FileResponse<br>(支持 Accept-Ranges)"| Client
 
-    %% --- 清理机制 ---
+    %% 清理机制
     Temp -.->|"后台异步任务<br>(BackgroundTasks)"| Clean
 
-    %% ==========================================
     %% 样式定义
-    %% ==========================================
     style Client fill:#1c1c1e,stroke:#007AFF,color:#fff
     style Bridge fill:#2c2c2c,stroke:#fff,color:#fff
-    
     style Auth fill:#FF9F0A,stroke:#fff,color:#000
     style Router fill:#1c1c1e,stroke:#007AFF,color:#fff
-    style 401 fill:#8B0000,stroke:#FF3B30,color:#fff
-    
+    style Unauthorized fill:#8B0000,stroke:#FF3B30,color:#fff
     style API fill:#1c1c1e,stroke:#007AFF,color:#fff
     style Spider fill:#3a3a3c,stroke:#FF3B30,color:#fff
     style Format fill:#007AFF,stroke:#007AFF,color:#fff
-    
     style Stream fill:#1c1c1e,stroke:#007AFF,color:#fff
     style Downloader fill:#004d00,stroke:#30D158,color:#fff
     style Temp fill:#1c1c1e,stroke:#30D158,color:#fff
