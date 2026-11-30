@@ -9,23 +9,64 @@ import hashlib
 import asyncio
 import requests
 import datetime
+import urllib.parse
 
 from database import db
-from fastapi import Body, APIRouter, Request, Query, Response, BackgroundTasks
 from cachetools import LRUCache
 from fastapi.concurrency import run_in_threadpool
+from fastapi import Body, APIRouter, Request, Query, Response, BackgroundTasks
 from fastapi.responses import RedirectResponse, JSONResponse, StreamingResponse, FileResponse
 from subsonic import (
     verify_user, 
     NAVIDROME_COVER_MAP, 
     get_current_user,
     apple_api,
-    DOWNLOAD_SEMAPHORE,
-    TEMP_DIR,
-    GO_CWD_PATH,
-    delete_after_ttl,
-    get_local_albums
+    get_local_albums,
+    get_virtual_artist_meta,
+    get_virtual_artist_cover,
+    build_nav_virtual_artists,
+    handle_apple_stream,
+    handle_feishin_stream_meta,
+    handle_feishin_mv_meta,
+    handle_feishin_mv_license,
+    GLOBAL_STARRED_CACHE,
+    GLOBAL_RATING_CACHE
 )
+
+def apply_starred_status(data, current_user: str):
+    user_stars = GLOBAL_STARRED_CACHE.get(current_user, {})
+    user_ratings = GLOBAL_RATING_CACHE.get(current_user, {})
+    
+    def _inject(obj):
+        if isinstance(obj, dict):
+            raw_id = str(obj.get("id", ""))
+            if raw_id:
+                clean_id = raw_id.replace("nav_", "").replace("vido_", "").replace("mv_", "")
+                super_clean = clean_id.split('_ctx_')[0] if '_ctx_' in clean_id else clean_id
+                super_clean = super_clean.replace("artist_name_", "").replace("artist_", "")
+                super_clean = re.sub(r'\D', '', super_clean)
+                
+                if raw_id in user_stars or clean_id in user_stars or super_clean in user_stars:
+                    obj["starred"] = True
+                    obj["starredAt"] = "2026-01-01T00:00:00.000Z"
+                    obj["starred_at"] = "2026-01-01T00:00:00.000Z"
+                
+                rating = user_ratings.get(raw_id) or user_ratings.get(clean_id) or user_ratings.get(super_clean)
+                if rating is not None:
+                    obj["userRating"] = rating
+                    obj["rating"] = rating
+                    
+            for key in ["albums", "songs", "song", "album", "artist", "similarArtist", "similarArtists"]:
+                if key in obj:
+                    if isinstance(obj[key], list):
+                        for sub in obj[key]: _inject(sub)
+                    elif isinstance(obj[key], dict):
+                        _inject(obj[key])
+
+    if isinstance(data, list):
+        for item in data: _inject(item)
+    elif isinstance(data, dict):
+        _inject(data)
 
 router = APIRouter(prefix="/api")
 GLOBAL_LOCAL_ALBUMS_NAV = None
@@ -37,22 +78,21 @@ http_client = httpx.AsyncClient(
 
 def create_list_response(data: list, total_count: int, start: int = 0):
     count_in_page = len(data)
-    
-    if total_count == 0:
+    if count_in_page == 0:
         range_str = "items */0"
-    elif count_in_page == 0:
-        range_str = f"items */{total_count}"
+        total_count = 0
     else:
         current_end_index = start + count_in_page - 1
+        if total_count < start + count_in_page:
+            total_count = start + count_in_page
         range_str = f"items {start}-{current_end_index}/{total_count}"
-        
+
     headers = {
         "X-Total-Count": str(total_count),
-        "x-total-count": str(total_count),
         "Content-Range": range_str,
-        "Access-Control-Expose-Headers": "X-Total-Count, Content-Range, x-total-count"
+        "Access-Control-Expose-Headers": "X-Total-Count, Content-Range"
     }
-    return Response(content=json.dumps(data), media_type="application/json", headers=headers)
+    return JSONResponse(content=data, headers=headers)
 
 ARTIST_ALBUM_CACHE = {} 
 
@@ -116,57 +156,58 @@ def generate_nav_jwt(username: str) -> str:
     
     return f"{msg}.{sig_b64}"
 
-@router.api_route("/auth/login", methods=["GET", "POST"])
+@router.post("/auth/login")
 async def nav_login(request: Request):
     username = ""
     password = ""
     try:
-        if request.method == "POST":
-            data = await request.json()
-            username = data.get("username", "")
-            password = data.get("password", "")
-        else:
-            username = request.query_params.get("u", "")
-            password = request.query_params.get("p", "")
+        data = await request.json()
+        username = data.get("username", "")
+        password = data.get("password", "")
     except: 
-        pass
+        username = request.query_params.get("u", "")
+        password = request.query_params.get("p", "")
         
     if not verify_user(username, password=password):
         return Response(content=json.dumps({"error": "Unauthorized"}), status_code=401, media_type="application/json")
 
     jwt_token = generate_nav_jwt(username)
 
-    resp = JSONResponse(content={
+    return {
         "id": username,
         "username": username, 
         "name": username,
         "email": f"{username}@apple.local", 
         "isAdmin": True, 
         "token": jwt_token
-    })
-    resp.set_cookie(key="jwt", value=jwt_token, max_age=86400*365, httponly=False, samesite="lax")
-    return resp
-
-@router.get("/library")
-async def nav_get_libraries(request: Request, _start: int = Query(0)):
-    lib_obj = {
-        "id": "1", 
-        "name": "Apple Bridge", 
-        "isDefault": True,
-        "folderCount": 1,
-        "songCount": 50000000,
-        "albumCount": 2000000,
-        "artistCount": 500000,
-        "lastScan": "2024-01-01T00:00:00Z",
-        "createdAt": "2024-01-01T00:00:00Z",
-        "updatedAt": "2024-01-01T00:00:00Z"
     }
-    return create_list_response([lib_obj], 1, _start)
 
 @router.get("/genre")
-async def nav_get_genres(request: Request, _start: int = Query(0)):
-    dummy_genre = {"id": "Apple Music", "name": "Apple Music", "songCount": 999, "albumCount": 999}
-    return create_list_response([dummy_genre], 1, _start)
+async def nav_get_genres(
+    request: Request, _start: int = Query(0), _end: int = Query(100),
+    _sort: str = Query(None), _order: str = Query(None), name: str = Query(None)
+):
+    raw_genres = await apple_api.get_genres()
+    if not raw_genres:
+        dummy_genre = {"id": "Apple Music", "name": "Apple Music", "songCount": 999, "albumCount": 999}
+        return create_list_response([dummy_genre], 1, _start)
+
+    items = [
+        {"id": str(g["id"]), "name": g["name"], "songCount": 999, "albumCount": 999}
+        for g in raw_genres
+    ]
+    if name:
+        q = name.strip().lower()
+        items = [g for g in items if q in g["name"].lower()]
+    if _sort:
+        rev = True if str(_order).upper() == "DESC" else False
+        try:
+            items.sort(key=lambda x: str(x.get(_sort, "")).lower(), reverse=rev)
+        except Exception:
+            pass
+    total_count = len(items)
+    end_idx = _end if _end > 0 else total_count
+    return create_list_response(items[_start:end_idx], total_count, _start)
 
 @router.get("/radio")
 async def nav_get_radios(request: Request, _start: int = Query(0)):
@@ -179,6 +220,11 @@ async def nav_keepalive():
 @router.get("/tag")
 async def nav_get_tags(request: Request, _start: int = Query(0)):
     return create_list_response([], 0, _start)
+
+def is_atmos_traits(traits) -> bool:
+    if not traits:
+        return False
+    return any("atmos" in str(t).lower() or "spatial" in str(t).lower() for t in traits)
 
 def map_nav_album(al: dict, force_artist_name: str = None, force_artist_id: str = None) -> dict:
     attr = al.get("attributes", {})
@@ -193,152 +239,497 @@ def map_nav_album(al: dict, force_artist_name: str = None, force_artist_id: str 
     else:
         artist_url = attr.get("artistUrl", "")
         if artist_url:
-            import re
             m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
             if m: artist_id = m.group(1)
             
     artist_name = force_artist_name or attr.get("artistName", "Unknown Artist")
     
     if artist_id == "0" and artist_name and artist_name != "Unknown Artist":
-        formatted_artist_id = f"artist_name_{artist_name}"
+        formatted_artist_id = f"artist_name_{urllib.parse.quote(artist_name)}"
     else:
         formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else "0"
     
     final_id = f"{real_al_id}_ctx_{artist_id}" if force_artist_id and artist_id != "0" else real_al_id
     
+    composer_name = attr.get("composerName") or ""
+    composer_id = ""
+    composers_rel = rels.get("composers", {}).get("data", [])
+    if composers_rel:
+        c_real_id = str(composers_rel[0].get("id", ""))
+        if c_real_id: composer_id = f"artist_{c_real_id}"
+        if not composer_name: composer_name = composers_rel[0].get("attributes", {}).get("name", "")
+
     pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
     if pic_url: 
         NAVIDROME_COVER_MAP[real_al_id] = pic_url
-        if force_artist_id: 
-            NAVIDROME_COVER_MAP[final_id] = pic_url
+        if force_artist_id: NAVIDROME_COVER_MAP[final_id] = pic_url
 
     release_date = attr.get("releaseDate", "2024-01-01")
     year_val = 2024
     try: year_val = int(release_date[:4])
     except: pass
     created_val = f"{release_date}T00:00:00Z"
+    
+    genre_names = attr.get("genreNames")
+    if not genre_names:
+        genre_names = ["Apple Music"]
 
-    return {
+    res = {
         "id": final_id, "name": attr.get("name", "Unknown Album"), "title": attr.get("name", "Unknown Album"),
         "artist": artist_name, "artistId": formatted_artist_id,
+        "artist_id": formatted_artist_id,
         "albumArtist": artist_name, "albumArtistId": formatted_artist_id,
-        "coverArt": real_al_id, "songCount": attr.get("trackCount", 1), 
+        "album_artist_id": formatted_artist_id,
+        "composer": composer_name,
+        "composerId": composer_id,
+        "composer_id": composer_id,
+        "coverArt": real_al_id, "cover_art": real_al_id,
+        "songCount": attr.get("trackCount", 1), "song_count": attr.get("trackCount", 1),
         "description": attr.get("editorialNotes", {}).get("standard", ""), 
         "comment": attr.get("editorialNotes", {}).get("standard", ""),      
         "isDir": True, "year": year_val, "minYear": year_val, "maxYear": year_val,
-        "created": created_val, "createdAt": created_val, "updatedAt": created_val,    
+        "created": created_val, "createdAt": created_val, "created_at": created_val,
+        "updatedAt": created_val, "updated_at": created_val, 
         "playDate": created_val, "play_date": created_val, "releaseDate": release_date,   
-        "genre": "Apple Music", "plays": 0, "playCount": 0, "duration": 0        
+        "genre": genre_names[0], "plays": 0, "playCount": 0, "play_count": 0, "duration": 0        
     }
+    
+    res["genres"] = [{"id": apple_api.resolve_genre_id(g), "name": g} for g in genre_names]
+    res["tags"] = {
+        "disctotal": ["1"],
+        "genre": genre_names
+    }
+    
+    album_name = attr.get("name", "")
+    track_count = attr.get("trackCount", 1)
+    
+    if " - EP" in album_name or album_name.endswith(" EP"):
+        res["tags"]["releasetype"] = ["ep"]
+        res["releaseType"] = "ep"
+    elif " - Single" in album_name or album_name.endswith(" Single") or attr.get("isSingle", False):
+        if track_count >= 2:
+            res["tags"]["releasetype"] = ["ep"]
+            res["releaseType"] = "ep"
+        else:
+            res["tags"]["releasetype"] = ["single"]
+            res["releaseType"] = "single"
+    else:
+        res["tags"]["releasetype"] = ["album"]
+        res["releaseType"] = "album"
+        
+    if "hi-res-lossless" in attr.get("audioTraits", []):
+        res["isHiRes"] = True
+        res["hires"] = True
 
-def map_nav_song(s: dict, default_album_id: str = "1", force_artist_name: str = None, force_artist_id: str = None) -> dict:
+    if is_atmos_traits(attr.get("audioTraits", [])):
+        res["codec"] = "atmos"
+        
+    if attr.get("contentRating") == "explicit":
+        res["explicit"] = True
+        res["rtng"] = 1
+        res["parentalWarning"] = True
+        res["explicitStatus"] = "e"
+        res["explicitstatus"] = "e"
+
+    if attr.get("isrc"):
+        res["isrc"] = str(attr.get("isrc"))
+    if attr.get("upc"):
+        res["upc"] = str(attr.get("upc"))
+        
+    return res
+
+def map_nav_song(s: dict, default_album_id: str = "1", force_artist_name: str = None, force_artist_id: str = None, request: Request = None, force_atmos: bool = False) -> dict:
     attr = s.get("attributes", {})
     rels = s.get("relationships", {})
     s_id = str(s.get("id", ""))
-    album_name = attr.get("albumName", "Unknown Album")
     
-    pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
+    raw_art_url = attr.get("artwork", {}).get("url", "")
+    if not raw_art_url and rels.get("albums", {}).get("data"):
+        raw_art_url = rels["albums"]["data"][0].get("attributes", {}).get("artwork", {}).get("url", "")
+    pic_url = apple_api.format_artwork(raw_art_url)
     if pic_url: NAVIDROME_COVER_MAP[s_id] = pic_url
     
-    album_id = default_album_id
-    if "_ctx_" not in default_album_id: 
-        if rels.get("albums", {}).get("data"):
-            album_id = str(rels["albums"]["data"][0].get("id", default_album_id))
-        if album_id == "1":
-            url_str = attr.get("url", "")
-            if url_str:
-                import re
-                m = re.search(r'/album/(?:[^/]+/)?(\d+)', url_str)
-                if m: album_id = m.group(1)
-            
+    artist_name = force_artist_name or attr.get("artistName") or "Unknown Artist"
     artist_id = "0"
+    artists_data = rels.get("artists", {}).get("data", [])
+    
     if force_artist_id:
         artist_id = force_artist_id.replace("artist_", "")
-    elif rels.get("artists", {}).get("data"):
-        artist_id = str(rels["artists"]["data"][0].get("id", "0"))
-    else:
-        artist_url = attr.get("artistUrl", "")
-        if artist_url:
-            import re
-            m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
-            if m: artist_id = m.group(1)
+    elif artists_data:
+        artist_id = str(artists_data[0].get("id", "0"))
             
-    artist_name = force_artist_name or attr.get("artistName", "Unknown Artist")
-    
-    if artist_id == "0" and artist_name != "Unknown Artist":
-        formatted_artist_id = f"artist_name_{artist_name}"
-    else:
-        formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else "0"
-    
+    formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else f"artist_name_{urllib.parse.quote(artist_name)}"
+
     dur_sec = int(attr.get("durationInMillis", 0)) // 1000
-    calc_size = int(dur_sec * 256 * 1000 / 8) if dur_sec > 0 else 5000000
-    path_str = f"https://music.apple.com/{apple_api.storefront}/song/{s_id}"
+    calc_size = int(dur_sec * 32000) if dur_sec > 0 else 5000000 
     
-    return {
+    album_id = default_album_id
+    if album_id == "1":
+        if rels.get("albums", {}).get("data"):
+            album_id = str(rels["albums"]["data"][0].get("id", "1"))
+            
+        if album_id == "1" and attr.get("url"):
+            m = re.search(r'/(?:album|music-video)/(?:[^/]+/)?(\d+)', attr.get("url"))
+            if m: album_id = m.group(1)
+
+    raw_title = attr.get("name") or "Unknown Title"
+    work_name = attr.get("workName")
+    if not work_name and ":" in raw_title:
+        work_name = raw_title.split(":")[0].strip()
+
+    title = raw_title
+    
+    genre_names = attr.get("genreNames")
+    if not genre_names:
+        genre_names = ["Apple Music"]
+
+    release_date = str(attr.get("releaseDate", "2024-01-01"))[:10]
+    year_val = 2024
+    try: year_val = int(release_date[:4])
+    except: pass
+
+    res = {
         "id": s_id, "mediaFileId": s_id, "songId": s_id, "parent": album_id, "isDir": False,
-        "title": attr.get("name", "Unknown Title"), "name": attr.get("name", "Unknown Title"),
-        "grouping": "", "work": "", "album": album_name, "albumId": album_id, 
-        "artist": artist_name, "artistId": formatted_artist_id,
-        "albumArtist": artist_name, "albumArtistId": formatted_artist_id, 
-        "trackNumber": attr.get("trackNumber", 1), "discNumber": attr.get("discNumber", 1),
-        "coverArt": s_id, "duration": dur_sec, "bitRate": 256, "size": calc_size, "suffix": "m4a", "contentType": "audio/mp4",
-        "path": path_str, "type": "music", "year": 2024, "createdAt": "2024-01-01T00:00:00Z", "updatedAt": "2024-01-01T00:00:00Z",
-        "playDate": "2024-01-01T00:00:00Z", "play_date": "2024-01-01T00:00:00Z", "created": "2024-01-01T00:00:00Z", "genre": "Apple Music", "plays": 0, "playCount": 0
+        "title": title, "name": title, 
+        "album": attr.get("albumName") or "Unknown Album", "albumId": album_id, "album_id": album_id,
+        "artist": artist_name, "artistId": formatted_artist_id, "artist_id": formatted_artist_id,
+        "albumArtist": artist_name, "albumArtistId": formatted_artist_id, "album_artist_id": formatted_artist_id,
+        "trackNumber": int(attr.get("trackNumber", 1)), "track_number": int(attr.get("trackNumber", 1)), "track": int(attr.get("trackNumber", 1)),
+        "discNumber": int(attr.get("discNumber", 1)), "disc_number": int(attr.get("discNumber", 1)),
+        "coverArt": s_id, "cover_art": s_id, "duration": dur_sec, "bitRate": 1411, "bit_rate": 1411,
+        "size": calc_size, "suffix": "m4a", "contentType": "audio/mp4",
+        "path": f"https://music.apple.com/song/{s_id}", "type": "music",
+        "year": year_val, "releaseDate": release_date,
+        "playCount": 0, "play_count": 0,
+        "genre": genre_names[0],
+        "created": "2026-01-01T00:00:00Z", "createdAt": "2026-01-01T00:00:00Z", "created_at": "2026-01-01T00:00:00Z",
+        "updatedAt": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
     }
+    
+    res["genres"] = [{"id": hashlib.md5(g.encode('utf-8')).hexdigest()[:16], "name": g} for g in genre_names]
+    res["tags"] = {
+        "disctotal": [str(attr.get("discNumber", 1))],
+        "genre": genre_names
+    }
+
+    if "hi-res-lossless" in attr.get("audioTraits", []):
+        res["isHiRes"] = True
+        res["hires"] = True
+
+    album_traits = []
+    if rels.get("albums", {}).get("data"):
+        album_traits = rels["albums"]["data"][0].get("attributes", {}).get("audioTraits", [])
+
+    if force_atmos or is_atmos_traits(attr.get("audioTraits", [])) or is_atmos_traits(album_traits):
+        res["codec"] = "atmos"
+
+    if attr.get("contentRating") == "explicit":
+        res["explicit"] = True
+        res["rtng"] = 1
+        res["parentalWarning"] = True
+        res["explicitStatus"] = "e"
+        res["explicitstatus"] = "e"
+
+    if attr.get("isrc"):
+        res["isrc"] = str(attr.get("isrc"))
+    if attr.get("upc"):
+        res["upc"] = str(attr.get("upc"))
+
+    composer_name = attr.get("composerName") or attr.get("attribution") or ""
+    composers_rel = rels.get("composers", {}).get("data", [])
+    if composers_rel and not composer_name:
+        composer_name = composers_rel[0].get("attributes", {}).get("name", "")
+    
+    is_feishin = False
+    if request:
+        ua = str(request.headers.get("user-agent", "")).lower()
+        client_c = str(request.query_params.get("c", "")).lower()
+        if "feishin" in ua or "feishin" in client_c:
+            is_feishin = True
+
+    if is_feishin:
+        composer_id = ""
+        if composers_rel:
+            c_real_id = str(composers_rel[0].get("id", ""))
+            if c_real_id: composer_id = f"artist_{c_real_id}"
+        if composer_name and not composer_id:
+            composer_id = f"artist_name_{urllib.parse.quote(composer_name)}"
+
+        if composer_name: res["composer"] = composer_name
+        if composer_id: res["composerId"] = composer_id
+        
+        work_info = work_name or ""
+        if composer_name and work_info:
+            work_info = f"{work_info} ({composer_name})"
+            if composer_id: work_info += f" [ID:{composer_id}]"  
+            
+        if work_info: 
+            res["work"] = work_info
+            res["grouping"] = work_info  
+            
+        if attr.get("movementName"): res["movementName"] = str(attr.get("movementName"))
+        if attr.get("movementNumber"): res["movementNumber"] = int(attr.get("movementNumber"))
+        
+        if artists_data:
+            res["artists"] = [{"id": f"artist_{a.get('id', '0')}", "name": a.get("attributes", {}).get("name", "Unknown")} for a in artists_data]
+
+    return res
+
+def map_nav_video(v: dict, album_id: str = "video_album_0", force_artist_name: str = None, force_artist_id: str = None, track_num: int = 1) -> dict:
+    attr = v.get("attributes", {})
+    rels = v.get("relationships", {})
+    mv_id = str(v.get("id", ""))
+    vido_id = f"vido_{mv_id}"
+
+    raw_art_url = attr.get("artwork", {}).get("url", "")
+    pic_url = apple_api.format_artwork(raw_art_url)
+    if pic_url:
+        NAVIDROME_COVER_MAP[vido_id] = pic_url
+        NAVIDROME_COVER_MAP[mv_id] = pic_url
+
+    artist_name = attr.get("artistName") or force_artist_name or "Unknown Artist"
+    album_artist = force_artist_name or artist_name
+    artist_id = "0"
+    artists_data = rels.get("artists", {}).get("data", [])
+    if force_artist_id:
+        artist_id = force_artist_id.replace("artist_", "")
+    elif artists_data:
+        artist_id = str(artists_data[0].get("id", "0"))
+    formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else f"artist_name_{urllib.parse.quote(artist_name)}"
+
+    dur_sec = int(attr.get("durationInMillis", 0)) // 1000
+    calc_size = int(dur_sec * 250000) if dur_sec > 0 else 30000000
+    release_date = str(attr.get("releaseDate") or "2024-01-01")[:10]
+    year_val = 2024
+    try: year_val = int(release_date[:4])
+    except: pass
+    created_val = f"{release_date}T00:00:00Z"
+
+    title = attr.get("name") or f"官方影像_{mv_id}"
+    genre_names = attr.get("genreNames") or ["Video"]
+    video_url = attr.get("url") or f"https://music.apple.com/{apple_api.storefront}/music-video/{mv_id}"
+    cover_id = vido_id if pic_url else (formatted_artist_id if artist_id != "0" else vido_id)
+
+    res = {
+        "id": vido_id, "mediaFileId": vido_id, "songId": vido_id,
+        "parent": album_id, "isDir": False, "isVideo": True, "hasVideo": True,
+        "title": title, "name": title,
+        "album": "★ Videos ★", "albumId": album_id, "album_id": album_id,
+        "artist": artist_name, "artistId": formatted_artist_id, "artist_id": formatted_artist_id,
+        "albumArtist": album_artist, "albumArtistId": formatted_artist_id, "album_artist_id": formatted_artist_id,
+        "trackNumber": track_num, "track_number": track_num, "track": track_num,
+        "discNumber": 1, "disc_number": 1,
+        "coverArt": cover_id, "cover_art": cover_id,
+        "duration": dur_sec,
+        "contentType": "video/mp4", "suffix": "mp4", "type": "Video", "mediaType": "Video",
+        "path": video_url, "size": calc_size,
+        "bitRate": 2000, "bit_rate": 2000,
+        "year": year_val, "releaseDate": release_date,
+        "playCount": 0, "play_count": 0,
+        "genre": genre_names[0],
+        "created": created_val, "createdAt": created_val, "created_at": created_val,
+        "updatedAt": created_val, "updated_at": created_val
+    }
+
+    res["genres"] = [{"id": hashlib.md5(g.encode('utf-8')).hexdigest()[:16], "name": g} for g in genre_names]
+    res["tags"] = {
+        "disctotal": ["1"],
+        "genre": genre_names
+    }
+
+    if attr.get("contentRating") == "explicit":
+        res["explicit"] = True
+        res["rtng"] = 1
+        res["parentalWarning"] = True
+        res["explicitStatus"] = "e"
+        res["explicitstatus"] = "e"
+
+    if attr.get("isrc"):
+        res["isrc"] = str(attr.get("isrc"))
+
+    return res
 
 @router.get("/album")
 async def nav_get_albums(
     request: Request, 
     _start: int = Query(0), _end: int = Query(100),
     _sort: str = Query(None), _order: str = Query(None),
-    artist_id: str = Query(None), name: str = Query(None), title: str = Query(None)
+    artist_id: str = Query(None), genre_id: str = Query(None), name: str = Query(None), title: str = Query(None),
+    starred: str = Query(None)
 ):
+    current_user = get_current_user(request)
+    is_starred_req = starred == "true" or request.query_params.get("starred") == "true"
+    if request.query_params.get("_filter"):
+        try:
+            f_json = json.loads(request.query_params.get("_filter"))
+            if str(f_json.get("starred")).lower() == "true":
+                is_starred_req = True
+            if not genre_id and f_json.get("genre_id"):
+                genre_id = str(f_json.get("genre_id"))
+        except: pass
+
+    if is_starred_req:
+        print(f"[DEBUG-Starred-Album] 开始处理专辑收藏请求. _start={_start}, _end={_end}")
+        async def fetch_star_album(item_id):
+            try:
+                clean_id = item_id.split('_ctx_')[0] if '_ctx_' in item_id else item_id
+                real_id = re.sub(r'\D', '', clean_id)
+                if real_id:
+                    al = await apple_api.get_album_detail(real_id)
+                    if al: 
+                        mapped = map_nav_album(al)
+                        mapped["id"] = item_id
+                        return mapped
+            except Exception as e:
+                print(f"[DEBUG-Starred-Album] 获取专辑 {item_id} 失败: {e}")
+                
+            return {
+                "id": item_id, "name": "未知专辑", "title": "未知专辑",
+                "artist": "Unknown Artist", "artistId": "0",
+                "albumArtist": "Unknown Artist", "albumArtistId": "0",
+                "coverArt": item_id, "cover_art": item_id,
+                "songCount": 1, "song_count": 1, "isDir": True,
+                "year": 2024, "created": "2026-01-01T00:00:00Z"
+            }
+            
+        user_stars = GLOBAL_STARRED_CACHE.get(current_user, {})
+        starred_ids = [k for k, v in user_stars.items() if v == "album"]
+        
+        tasks = [fetch_star_album(k) for k in starred_ids]
+        results = await asyncio.gather(*tasks)
+        albums = [r for r in results if r]
+        
+        apply_starred_status(albums, current_user)
+        
+        if _sort:
+            sort_key = _sort
+            if sort_key == "recently_added": sort_key = "created"
+            elif sort_key == "max_year": sort_key = "year"
+            rev = True if str(_order).upper() == "DESC" else False
+            try: albums.sort(key=lambda x: str(x.get(sort_key, "")), reverse=rev)
+            except Exception as e: pass
+
+        total_count = len(albums)
+        end_idx = _end if _end > 0 else total_count
+        sliced_albums = albums[_start:end_idx]
+        
+        return create_list_response(sliced_albums, total_count, _start)
+
     global GLOBAL_LOCAL_ALBUMS_NAV
     albums = []
     
     try:
+        original_artist_id = artist_id
         if artist_id and artist_id != "0":
+            if artist_id.startswith("similar-"):
+                source_album_id = re.sub(r'\D', '', artist_id[len("similar-"):].split("_ctx_")[0])
+                if not source_album_id:
+                    return create_list_response([], 0, _start)
+
+                similar_albums_raw = await apple_api.get_similar_albums(source_album_id)
+                if _sort:
+                    rev = (_order == "DESC")
+                    try:
+                        if _sort in ("max_year", "year", "releaseDate"):
+                            similar_albums_raw.sort(key=lambda x: x.get("attributes", {}).get("releaseDate", "0"), reverse=rev)
+                        elif _sort in ("name", "title"):
+                            similar_albums_raw.sort(key=lambda x: str(x.get("attributes", {}).get("name", "")).lower(), reverse=rev)
+                    except: pass
+
+                total_similar = len(similar_albums_raw)
+                end_idx = _end if _end > 0 else total_similar
+                sliced = similar_albums_raw[_start:end_idx]
+                for al in sliced:
+                    albums.append(map_nav_album(al))
+
+                apply_starred_status(albums, current_user)
+                return create_list_response(albums, total_similar, _start)
+
+            v_meta = get_virtual_artist_meta(artist_id)
+            if v_meta:
+                atmos_albums_raw = await apple_api.get_atmos_albums()
+                if _sort:
+                    rev = (_order == "DESC")
+                    try:
+                        if _sort in ("max_year", "year", "releaseDate"):
+                            atmos_albums_raw = sorted(atmos_albums_raw, key=lambda x: x.get("attributes", {}).get("releaseDate", "0"), reverse=rev)
+                        elif _sort in ("name", "title"):
+                            atmos_albums_raw = sorted(atmos_albums_raw, key=lambda x: str(x.get("attributes", {}).get("name", "")).lower(), reverse=rev)
+                    except: pass
+
+                total_atmos = len(atmos_albums_raw)
+                end_idx = _end if _end > 0 else total_atmos
+                sliced = atmos_albums_raw[_start:end_idx]
+                for al in sliced:
+                    albums.append(map_nav_album(al))
+
+                apply_starred_status(albums, current_user)
+                return create_list_response(albums, total_atmos, _start)
+
             if artist_id.startswith("artist_name_"):
                 query_name = artist_id.replace("artist_name_", "")
+                while "%" in query_name:
+                    unquoted = urllib.parse.unquote(query_name)
+                    if unquoted == query_name: break
+                    query_name = unquoted
+                
                 search_res = await apple_api.search(query_name, limit=1, types="artists")
                 if search_res.get("artists"):
                     artist_id = f"artist_{search_res['artists'][0]['id']}"
                 else:
                     return create_list_response([], 0, _start)
 
-            import re
             real_artist_id = re.sub(r'\D', '', artist_id)
-            artist_info = {}
-            try: artist_info = await apple_api.get_artist_detail(real_artist_id)
-            except: pass
-            
+            if _start == 0:
+                artist_info, all_albums_raw, artist_videos = await asyncio.gather(
+                    apple_api.get_artist_detail(real_artist_id),
+                    apple_api.get_artist_albums(real_artist_id, limit=100),
+                    apple_api.get_artist_music_videos(real_artist_id),
+                    return_exceptions=True
+                )
+                if isinstance(artist_info, Exception) or not isinstance(artist_info, dict):
+                    artist_info = {}
+                if isinstance(all_albums_raw, Exception) or not isinstance(all_albums_raw, list):
+                    all_albums_raw = []
+                if isinstance(artist_videos, Exception) or not isinstance(artist_videos, list):
+                    artist_videos = []
+            else:
+                artist_info, all_albums_raw = await asyncio.gather(
+                    apple_api.get_artist_detail(real_artist_id),
+                    apple_api.get_artist_albums(real_artist_id, limit=100),
+                    return_exceptions=True
+                )
+                if isinstance(artist_info, Exception) or not isinstance(artist_info, dict):
+                    artist_info = {}
+                if isinstance(all_albums_raw, Exception) or not isinstance(all_albums_raw, list):
+                    all_albums_raw = []
+                artist_videos = []
+
             target_name = artist_info.get("attributes", {}).get("name", "") if artist_info else ""
-            all_albums_raw = await apple_api.get_artist_albums(real_artist_id, limit=100)
             
             valid_albums = []
             for al in all_albums_raw:
-                al_attr = al.get("attributes", {})
-                
-                if al_attr.get("isSingle", False) == True:
-                    continue
-                    
-                al_artist = al_attr.get("artistName", "")
-                if not target_name or target_name.lower() in al_artist.lower():
-                    valid_albums.append(al)
+                valid_albums.append(al)
+
+            total_artist_albums = len(valid_albums)
 
             if _start == 0:
                 virtual_mv_album_id = f"virtual_mv_album_{real_artist_id}"
                 pic_url = apple_api.format_artwork(artist_info.get("attributes", {}).get("artwork", {}).get("url", "")) if artist_info else ""
                 if pic_url: NAVIDROME_COVER_MAP[virtual_mv_album_id] = pic_url
+                video_count = len(artist_videos)
+                video_duration = sum(int(v.get("attributes", {}).get("durationInMillis", 0)) // 1000 for v in artist_videos)
                 albums.append({
                     "id": virtual_mv_album_id, "name": "★ Videos ★", "title": "★ Videos ★",
-                    "artist": target_name or "Artist", "artistId": f"artist_{real_artist_id}", 
-                    "albumArtist": target_name or "Artist", "albumArtistId": f"artist_{real_artist_id}", 
-                    "coverArt": virtual_mv_album_id, "songCount": 99, "duration": 0, "isDir": True,
+                    "artist": target_name or "Artist", "artistId": original_artist_id, "artist_id": original_artist_id,
+                    "albumArtist": target_name or "Artist", "albumArtistId": original_artist_id, "album_artist_id": original_artist_id,
+                    "coverArt": virtual_mv_album_id, "cover_art": virtual_mv_album_id,
+                    "songCount": video_count, "song_count": video_count, "duration": video_duration, "isDir": True,
                     "year": 2099, "maxYear": 2099, "minYear": 2099, "releaseDate": "2099-01-01",
-                    "created": "2099-01-01T00:00:00Z", "createdAt": "2099-01-01T00:00:00Z",
-                    "updatedAt": "2099-01-01T00:00:00Z", "description": "Apple Music 精选MV", "genre": "Video"
+                    "created": "2099-01-01T00:00:00Z", "createdAt": "2099-01-01T00:00:00Z", "created_at": "2099-01-01T00:00:00Z",
+                    "updatedAt": "2099-01-01T00:00:00Z", "updated_at": "2099-01-01T00:00:00Z", "description": "Apple Music 精选MV", "genre": "Video"
                 })
+                total_artist_albums += 1
 
             if _sort:
                 rev = (_order == "DESC")
@@ -348,11 +739,66 @@ async def nav_get_albums(
             end_idx = _end if _end > 0 else len(valid_albums)
             sliced = valid_albums[_start:end_idx]
             for al in sliced: 
-                albums.append(map_nav_album(al, force_artist_name=target_name or "Unknown Artist", force_artist_id=f"artist_{real_artist_id}"))
+                albums.append(map_nav_album(al, force_artist_name=target_name or "Unknown Artist", force_artist_id=original_artist_id))
                 
-            dynamic_total = len(valid_albums) + 1 
-            return create_list_response(albums, dynamic_total, _start)
+            apply_starred_status(albums, current_user)
+            return create_list_response(albums, total_artist_albums, _start)
 
+        if genre_id:
+            content = await apple_api.get_genre_content(genre_id)
+            genre_albums_raw = list(content.get("albums") or [])
+            genre_videos_raw = list(content.get("videos") or [])
+            curator_id = content.get("curator_id") or ""
+            genre_name = content.get("name") or genre_id
+
+            if _sort:
+                rev = (_order == "DESC")
+                try:
+                    if _sort in ("max_year", "year", "releaseDate"):
+                        genre_albums_raw.sort(key=lambda x: x.get("attributes", {}).get("releaseDate", "0"), reverse=rev)
+                    elif _sort in ("name", "title"):
+                        genre_albums_raw.sort(key=lambda x: str(x.get("attributes", {}).get("name", "")).lower(), reverse=rev)
+                except: pass
+
+            all_items = []
+            if genre_videos_raw and curator_id:
+                virtual_mv_genre_id = f"virtual_mv_genre_{curator_id}"
+                pic_url = ""
+                for v in genre_videos_raw:
+                    pic_url = apple_api.format_artwork(v.get("attributes", {}).get("artwork", {}).get("url", ""))
+                    if pic_url:
+                        break
+                if not pic_url:
+                    pic_url = content.get("cover") or ""
+                if pic_url:
+                    NAVIDROME_COVER_MAP[virtual_mv_genre_id] = pic_url
+                video_duration = sum(int(v.get("attributes", {}).get("durationInMillis", 0)) // 1000 for v in genre_videos_raw)
+                all_items.append({
+                    "id": virtual_mv_genre_id, "name": "★ Videos ★", "title": "★ Videos ★",
+                    "artist": genre_name, "artistId": "0", "artist_id": "0",
+                    "albumArtist": genre_name, "albumArtistId": "0", "album_artist_id": "0",
+                    "coverArt": virtual_mv_genre_id, "cover_art": virtual_mv_genre_id,
+                    "songCount": len(genre_videos_raw), "song_count": len(genre_videos_raw),
+                    "duration": video_duration, "isDir": True,
+                    "year": 2099, "maxYear": 2099, "minYear": 2099, "releaseDate": "2099-01-01",
+                    "created": "2099-01-01T00:00:00Z", "createdAt": "2099-01-01T00:00:00Z", "created_at": "2099-01-01T00:00:00Z",
+                    "updatedAt": "2099-01-01T00:00:00Z", "updated_at": "2099-01-01T00:00:00Z",
+                    "playDate": "2099-01-01T00:00:00Z", "play_date": "2099-01-01T00:00:00Z",
+                    "description": f"{genre_name} 精选MV", "genre": "Video",
+                    "genres": [{"id": str(curator_id), "name": genre_name}],
+                    "tags": {"disctotal": ["1"], "genre": [genre_name], "releasetype": ["album"]},
+                    "releaseType": "album", "plays": 0, "playCount": 0, "play_count": 0
+                })
+
+            for al in genre_albums_raw:
+                all_items.append(map_nav_album(al))
+
+            total_genre = len(all_items)
+            end_idx = _end if _end > 0 else total_genre
+            albums = all_items[_start:end_idx]
+            apply_starred_status(albums, current_user)
+            return create_list_response(albums, total_genre, _start)
+            
         search_query = name or title
         if search_query:
             data = await apple_api.search(search_query, limit=50)
@@ -360,24 +806,103 @@ async def nav_get_albums(
             end_idx = _end if _end > 0 else len(all_albums)
             sliced = all_albums[_start:end_idx]
             for al in sliced: albums.append(map_nav_album(al))
-            return create_list_response(albums, len(all_albums), _start)
-
-        else:
-            classical_albums = await apple_api.get_top_100_albums()
-            end_idx = _end if _end > 0 else len(classical_albums)
-            sliced_items = classical_albums[_start:end_idx]
             
-            for al in sliced_items:
-                albums.append(map_nav_album(al))
-                
-            return create_list_response(albums, len(classical_albums), _start)
+            apply_starred_status(albums, current_user)
+            return create_list_response(albums, len(all_albums), _start)
+            
+        else:
+            if apple_api._genres_mem is None:
+                await apple_api.get_genres()
+            classical_albums = await apple_api.get_top_100_albums()
+            total_len = len(classical_albums)
+            
+            end_idx = _end if _end > 0 else total_len
+            sliced_items = classical_albums[_start:end_idx]
+            for al in sliced_items: albums.append(map_nav_album(al))
+            
+            apply_starred_status(albums, current_user)
+            return create_list_response(albums, total_len, _start)
             
     except Exception as e:
-        print(f"[错误] nav_get_albums 异常: {e}")
         return create_list_response([], 0, _start)
 
 @router.get("/album/{id}")
-async def nav_get_album_detail(id: str):
+async def nav_get_album_detail(request: Request, id: str):
+    current_user = get_current_user(request)
+    print(f"🐛 [DEBUG nav_get_album_detail] 进入路由，接收到请求 id: {id}")
+
+    if id == "1":
+        print(f"🐛 [DEBUG nav_get_album_detail] ID 为 1, 返回默认错误字典")
+        return {"id": "1", "name": "请在 Feishin 中强制刷新/清理缓存", "artist": "缓存过时", "songCount": 0, "songs": [], "coverArt": "1"}
+
+    if id.startswith("virtual_mv_album_") or id.startswith("video_album_"):
+        real_artist_id = id.replace("virtual_mv_album_", "").replace("video_album_", "")
+        display_artist = "Artist"
+        try:
+            art = await apple_api.get_artist_detail(real_artist_id)
+            display_artist = art.get("attributes", {}).get("name", "Artist")
+            pic_url = apple_api.format_artwork(art.get("attributes", {}).get("artwork", {}).get("url", ""))
+            if pic_url: NAVIDROME_COVER_MAP[id] = pic_url
+        except: pass
+
+        videos_raw = await apple_api.get_artist_music_videos(real_artist_id)
+        nav_videos = [
+            map_nav_video(v, album_id=id, force_artist_name=display_artist, force_artist_id=f"artist_{real_artist_id}", track_num=idx + 1)
+            for idx, v in enumerate(videos_raw)
+        ]
+        total_duration = sum(v.get("duration", 0) for v in nav_videos)
+
+        res = {
+            "id": id, "name": "★ Videos ★", "title": "★ Videos ★",
+            "artist": display_artist, "artistId": f"artist_{real_artist_id}", "artist_id": f"artist_{real_artist_id}",
+            "albumArtist": display_artist, "albumArtistId": f"artist_{real_artist_id}", "album_artist_id": f"artist_{real_artist_id}",
+            "coverArt": id, "cover_art": id,
+            "songCount": len(nav_videos), "song_count": len(nav_videos), "duration": total_duration, "isDir": True,
+            "year": 2099, "maxYear": 2099, "minYear": 2099, "releaseDate": "2099-01-01",
+            "created": "2099-01-01T00:00:00Z", "createdAt": "2099-01-01T00:00:00Z", "created_at": "2099-01-01T00:00:00Z",
+            "updatedAt": "2099-01-01T00:00:00Z", "updated_at": "2099-01-01T00:00:00Z", 
+            "description": "Apple Music 精选MV", "genre": "Video",
+            "songs": nav_videos
+        }
+        apply_starred_status(res, current_user)
+        return res
+
+    if id.startswith("virtual_mv_genre_"):
+        curator_id = id[len("virtual_mv_genre_"):]
+        content = await apple_api.get_genre_content(curator_id)
+        videos_raw = content.get("videos") or []
+        genre_name = content.get("name") or "Apple Music"
+        pic_url = ""
+        for v in videos_raw:
+            pic_url = apple_api.format_artwork(v.get("attributes", {}).get("artwork", {}).get("url", ""))
+            if pic_url:
+                break
+        if not pic_url:
+            pic_url = content.get("cover") or ""
+        if pic_url:
+            NAVIDROME_COVER_MAP[id] = pic_url
+
+        nav_videos = [
+            map_nav_video(v, album_id=id, track_num=idx + 1)
+            for idx, v in enumerate(videos_raw)
+        ]
+        total_duration = sum(v.get("duration", 0) for v in nav_videos)
+
+        res = {
+            "id": id, "name": "★ Videos ★", "title": "★ Videos ★",
+            "artist": genre_name, "artistId": "0", "artist_id": "0",
+            "albumArtist": genre_name, "albumArtistId": "0", "album_artist_id": "0",
+            "coverArt": id, "cover_art": id,
+            "songCount": len(nav_videos), "song_count": len(nav_videos), "duration": total_duration, "isDir": True,
+            "year": 2099, "maxYear": 2099, "minYear": 2099, "releaseDate": "2099-01-01",
+            "created": "2099-01-01T00:00:00Z", "createdAt": "2099-01-01T00:00:00Z", "created_at": "2099-01-01T00:00:00Z",
+            "updatedAt": "2099-01-01T00:00:00Z", "updated_at": "2099-01-01T00:00:00Z",
+            "description": f"{genre_name} 精选MV", "genre": "Video",
+            "songs": nav_videos
+        }
+        apply_starred_status(res, current_user)
+        return res
+
     ctx_artist_name = None
     ctx_artist_id = None
     real_id = id
@@ -391,111 +916,359 @@ async def nav_get_album_detail(id: str):
         except: pass
 
     try:
+        print(f"🐛 [DEBUG nav_get_album_detail] 准备调用 API 获取专辑详情，数字 ID: {real_id}")
         album_data = await apple_api.get_album_detail(real_id)
+        tracks_data = album_data.get("relationships", {}).get("tracks", {}).get("data", [])
+        album_is_atmos = is_atmos_traits(album_data.get("attributes", {}).get("audioTraits", [])) or any(
+            is_atmos_traits(s.get("attributes", {}).get("audioTraits", [])) for s in tracks_data
+        )
+        
         nav_songs = [
-            map_nav_song(s, default_album_id=id, force_artist_name=ctx_artist_name, force_artist_id=ctx_artist_id) 
-            for s in album_data.get("relationships", {}).get("tracks", {}).get("data", [])
+            map_nav_song(s, default_album_id=id, force_artist_name=ctx_artist_name, force_artist_id=ctx_artist_id, request=request, force_atmos=album_is_atmos) 
+            for s in tracks_data
         ]
         al_mapped = map_nav_album(album_data, force_artist_name=ctx_artist_name, force_artist_id=ctx_artist_id)
+        if album_is_atmos:
+            al_mapped["codec"] = "atmos"
         
-        al_mapped["id"] = id
+        al_mapped["id"] = id 
         al_mapped["songCount"] = len(nav_songs)
         al_mapped["duration"] = sum(s.get("duration", 0) for s in nav_songs)
         al_mapped["songs"] = nav_songs
+        
+        print(f"🐛 [DEBUG nav_get_album_detail] 专辑歌曲提取完成，共 {len(nav_songs)} 首")
+        
+        current_desc = al_mapped.get("description", "")
+        if apple_api._is_generic_apple_desc(current_desc):
+            current_desc = ""
+        if not current_desc:
+            print(f"🐛 [DEBUG nav_get_album_detail] API 无介绍，尝试通过 Web 爬取，专辑ID: {real_id}")
+            client_storefront = apple_api.storefront
+            detail_url = f"https://music.apple.com/{client_storefront}/album/{real_id}"
+            web_headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+                'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
+            }
+            try:
+                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as web_client:
+                    d_resp = await web_client.get(detail_url, headers=web_headers)
+                    if d_resp.status_code == 200:
+                        import html, json
+                        m_desc = re.search(r'"description":"([^"\\]*(?:\\.[^"\\]*)*)"', d_resp.text)
+                        if m_desc:
+                            try:
+                                clean_desc = json.loads(f'"{m_desc.group(1)}"')
+                                current_desc = html.unescape(clean_desc)
+                                print(f"🐛 [DEBUG nav_get_album_detail] Web 抓取介绍成功")
+                            except Exception:
+                                pass
+                        current_desc = re.sub(r'<[^>]+>', '', str(current_desc)).strip()
+                        if apple_api._is_generic_apple_desc(current_desc):
+                            current_desc = ""
+                        print(f"🐛 [DEBUG nav_get_album_detail] Web 抓取介绍长度: {len(current_desc)}")
+                    else:
+                        print(f"🐛 [DEBUG nav_get_album_detail] 网页请求失败，状态码: {d_resp.status_code}")
+            except Exception as e:
+                print(f"🐛 [Navidrome DEBUG] 专辑网页抓取异常: {e}")
+
+        if not current_desc:
+            current_desc = await apple_api.netease.search_and_get_album_desc(al_mapped.get("name", ""), al_mapped.get("artist", ""))
+
+        if not current_desc:
+            short_desc = re.sub(r'<[^>]+>', '', str((album_data.get("attributes", {}).get("editorialNotes") or {}).get("short", ""))).strip()
+            if not apple_api._is_generic_apple_desc(short_desc):
+                current_desc = short_desc
+                
+        if current_desc:
+            al_mapped["description"] = current_desc
+            al_mapped["comment"] = current_desc
+            al_mapped["notes"] = current_desc
+        else:
+            al_mapped["description"] = ""
+            al_mapped["comment"] = ""
+
+        apply_starred_status(al_mapped, current_user)
+        
+        print(f"✅ [DEBUG nav_get_album_detail] 即将返回给框架的数据结构 (前 100 字符): {str(al_mapped)[:100]}...")
+        print(f"🔍 [DEBUG nav_get_album_detail] 检查字典内容: notes 长度: {len(al_mapped.get('notes',''))}, keys: {list(al_mapped.keys())}")
         return al_mapped
     except Exception as e: 
-        print(f"❌ [nav_get_album_detail] 异常: {e}")
-        return Response(status_code=404)
+        print(f"❌ [DEBUG nav_get_album_detail] 发生未捕获异常: {e}")
+        return {"id": id, "name": "加载失败/专辑不存在", "songs": [], "songCount": 0, "coverArt": "1"}
 
 @router.get("/artist")
-async def nav_search_artists(request: Request, _start: int = Query(0), _end: int = Query(100), name: str = Query(None)):
+async def nav_search_artists(
+    request: Request, _start: int = Query(0), _end: int = Query(100), 
+    name: str = Query(None), starred: str = Query(None), role: str = Query(None)
+):
+    current_user = get_current_user(request)
+    is_starred_req = starred == "true" or request.query_params.get("starred") == "true"
+    if request.query_params.get("_filter"):
+        try:
+            f_json = json.loads(request.query_params.get("_filter"))
+            if str(f_json.get("starred")).lower() == "true":
+                is_starred_req = True
+        except: pass
+
+    if is_starred_req:
+        print(f"[DEBUG-Starred-Artist] 开始处理歌手收藏请求. _start={_start}, _end={_end}")
+        async def fetch_star_artist(item_id):
+            try:
+                v_meta = get_virtual_artist_meta(item_id)
+                if v_meta:
+                    pic_url = await get_virtual_artist_cover(v_meta["id"])
+                    return {
+                        "id": item_id, "name": v_meta["name"],
+                        "coverArt": item_id, "cover_art": item_id,
+                        "artistImageUrl": pic_url,
+                        "smallImageUrl": pic_url, "mediumImageUrl": pic_url,
+                        "largeImageUrl": pic_url, "albumCount": 1, "album_count": 1
+                    }
+                if item_id.startswith("artist_name_"):
+                    query_name = item_id.replace("artist_name_", "")
+                    while "%" in query_name:
+                        unquoted = urllib.parse.unquote(query_name)
+                        if unquoted == query_name: break
+                        query_name = unquoted
+                    search_res = await apple_api.search(query_name, limit=1, types="artists")
+                    if search_res.get("artists"):
+                        art = search_res["artists"][0]
+                        attr = art.get("attributes", {})
+                        pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
+                        return {
+                            "id": item_id, "name": attr.get("name", "Unknown"),
+                            "coverArt": item_id, "cover_art": item_id,
+                            "artistImageUrl": pic_url, 
+                            "smallImageUrl": pic_url, "mediumImageUrl": pic_url, 
+                            "largeImageUrl": pic_url, "albumCount": 1, "album_count": 1
+                        }
+                else:
+                    clean_id = item_id.split('_ctx_')[0] if '_ctx_' in item_id else item_id
+                    real_id = re.sub(r'\D', '', clean_id)
+                    if real_id:
+                        art = await apple_api.get_artist_detail(real_id)
+                        if art:
+                            attr = art.get("attributes", {})
+                            pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
+                            return {
+                                "id": item_id, "name": attr.get("name", "Unknown"),
+                                "coverArt": item_id, "cover_art": item_id,
+                                "artistImageUrl": pic_url, 
+                                "smallImageUrl": pic_url, "mediumImageUrl": pic_url, 
+                                "largeImageUrl": pic_url, "albumCount": 1, "album_count": 1
+                            }
+            except Exception as e:
+                print(f"[DEBUG-Starred-Artist] 获取歌手 {item_id} 失败: {e}")
+                
+            return {
+                "id": item_id, "name": "未知歌手 (数据加载失败)",
+                "coverArt": item_id, "cover_art": item_id,
+                "albumCount": 1, "album_count": 1
+            }
+
+        user_stars = GLOBAL_STARRED_CACHE.get(current_user, {})
+        starred_ids = [k for k, v in user_stars.items() if v == "artist"]
+        
+        tasks = [fetch_star_artist(k) for k in starred_ids]
+        results = await asyncio.gather(*tasks)
+        artists = [r for r in results if r]
+        
+        apply_starred_status(artists, current_user)
+        
+        _sort = request.query_params.get("_sort")
+        _order = request.query_params.get("_order")
+        if _sort:
+            rev = True if str(_order).upper() == "DESC" else False
+            try: artists.sort(key=lambda x: str(x.get(_sort, "")), reverse=rev)
+            except Exception as e: pass
+
+        total_count = len(artists)
+        end_idx = _end if _end > 0 else total_count
+        sliced_artists = artists[_start:end_idx]
+        
+        return create_list_response(sliced_artists, total_count, _start)
+
     artists = []
     try:
         if name:
+            matched_virtual = build_nav_virtual_artists(name)
             data = await apple_api.search(name, limit=50)
             all_artists = data.get("artists", [])
-            end_idx = _end if _end > 0 else len(all_artists)
-            sliced = all_artists[_start:end_idx]
+            mapped_search = []
             
-            for art in sliced:
+            for art in all_artists:
                 attr = art.get("attributes", {})
                 art_id = str(art["id"])
                 pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
                 if pic_url: NAVIDROME_COVER_MAP[f"artist_{art_id}"] = pic_url
-                artists.append({
+                mapped_search.append({
                     "id": f"artist_{art_id}", "name": attr.get("name", "Unknown"),
-                    "coverArt": f"artist_{art_id}", "artistImageUrl": pic_url, 
+                    "coverArt": f"artist_{art_id}", "cover_art": f"artist_{art_id}",
+                    "artistImageUrl": pic_url, 
                     "smallImageUrl": pic_url, "mediumImageUrl": pic_url, 
-                    "largeImageUrl": pic_url, "albumCount": 1
+                    "largeImageUrl": pic_url, "albumCount": 1, "album_count": 1
                 })
-            return create_list_response(artists, len(all_artists), _start)
-        return create_list_response([], 0, _start)
+            combined = matched_virtual + mapped_search
+            end_idx = _end if _end > 0 else len(combined)
+            artists = combined[_start:end_idx]
+            apply_starred_status(artists, current_user)
+            return create_list_response(artists, 500000, _start)
+
+        v_artists = build_nav_virtual_artists()
+        apply_starred_status(v_artists, current_user)
+        _sort = request.query_params.get("_sort")
+        _order = request.query_params.get("_order")
+        if _sort:
+            rev = True if str(_order).upper() == "DESC" else False
+            try: v_artists.sort(key=lambda x: str(x.get(_sort, "")), reverse=rev)
+            except Exception: pass
+        total_v = len(v_artists)
+        end_idx = _end if _end > 0 else total_v
+        return create_list_response(v_artists[_start:end_idx], total_v, _start)
     except Exception as e:
-        return create_list_response([], 0, _start)
+        return create_list_response([], 500000, _start)
 
 @router.get("/artist/{id}")
-async def nav_get_artist_detail(id: str):
-    """获取歌手详情：增加健壮性检查"""
-    if not id or id == "0": 
+async def nav_get_artist_detail(request: Request, id: str):
+    current_user = get_current_user(request)
+    print(f"🐛 [DEBUG nav_get_artist_detail] 进入路由，接收到请求 id: {id}")
+    
+    if not id or id == "0":
+        print(f"🐛 [DEBUG nav_get_artist_detail] ID 为空或0，直接返回默认字典。")
         return {"id": id, "name": "未知歌手", "biography": "", "smallImageUrl": "", "mediumImageUrl": "", "largeImageUrl": "", "coverArt": id, "similarArtist": [], "similarArtists": []}
+
+    if id.startswith("similar-"):
+        source_album_id = re.sub(r'\D', '', id[len("similar-"):].split("_ctx_")[0])
+        album_name = ""
+        pic_url = NAVIDROME_COVER_MAP.get(id) or NAVIDROME_COVER_MAP.get(source_album_id) or ""
+        desc = ""
+        if source_album_id:
+            try:
+                album_data = await apple_api.get_album_detail(source_album_id)
+                attr = album_data.get("attributes", {})
+                album_name = attr.get("name", "")
+                fetched_pic = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
+                if fetched_pic:
+                    pic_url = fetched_pic
+                desc = await apple_api.get_album_description(source_album_id, album_data)
+            except Exception:
+                pass
+        if pic_url:
+            NAVIDROME_COVER_MAP[id] = pic_url
+            NAVIDROME_COVER_MAP[f"ar-{id}"] = pic_url
+            if source_album_id:
+                NAVIDROME_COVER_MAP[source_album_id] = pic_url
+        display_name = f"相似专辑 - {album_name}" if album_name else "相似专辑"
+        final_desc = desc or (f"与《{album_name}》相似的专辑" if album_name else "相似专辑推荐")
+        res = {
+            "id": id, "name": display_name, "biography": final_desc, "description": final_desc, "notes": final_desc,
+            "smallImageUrl": pic_url, "mediumImageUrl": pic_url, "largeImageUrl": pic_url,
+            "image_url": pic_url, "coverArt": id,
+            "albumCount": 1, "album_count": 1, "songCount": 0, "song_count": 0,
+            "similarArtist": [], "similarArtists": []
+        }
+        apply_starred_status(res, current_user)
+        return res
+
+    v_meta = get_virtual_artist_meta(id)
+    if v_meta:
+        pic_url = await get_virtual_artist_cover(v_meta["id"])
+        if pic_url:
+            NAVIDROME_COVER_MAP[id] = pic_url
+            NAVIDROME_COVER_MAP[f"ar-{id}"] = pic_url
+        atmos_albums = await apple_api.get_atmos_albums()
+        desc = f"Apple Music 杜比全景声专辑 ({len(atmos_albums)})"
+        album_count = len(atmos_albums)
+        res = {
+            "id": id, "name": v_meta["name"], "biography": desc, "description": desc, "notes": desc,
+            "smallImageUrl": pic_url, "mediumImageUrl": pic_url, "largeImageUrl": pic_url,
+            "image_url": pic_url, "coverArt": id,
+            "albumCount": album_count, "album_count": album_count, "songCount": 0, "song_count": 0,
+            "similarArtist": [], "similarArtists": []
+        }
+        apply_starred_status(res, current_user)
+        return res
         
     try:
         if id.startswith("artist_name_"):
             query_name = id.replace("artist_name_", "")
+            while "%" in query_name:
+                unquoted = urllib.parse.unquote(query_name)
+                if unquoted == query_name: break
+                query_name = unquoted
+                
+            print(f"🐛 [DEBUG nav_get_artist_detail] ID 为名称形式，执行搜索: {query_name}")
             search_res = await apple_api.search(query_name, limit=1, types="artists")
             if search_res.get("artists"):
                 real_id = str(search_res["artists"][0]["id"])
                 id = f"artist_{real_id}"
+                print(f"🐛 [DEBUG nav_get_artist_detail] 名称搜索成功，映射为真实 ID: {id}")
             else:
+                print(f"🐛 [DEBUG nav_get_artist_detail] 名称搜索失败，返回默认结构。")
                 return {"id": id, "name": query_name, "biography": "未找到该歌手详细信息", "coverArt": id, "similarArtist": [], "similarArtists": []}
 
-        import re
         real_id = re.sub(r'\D', '', id)
+        print(f"🐛 [DEBUG nav_get_artist_detail] 准备调用 API 获取歌手详情，数字 ID: {real_id}")
         artist_data = await apple_api.get_artist_detail(real_id)
         
         if not artist_data or "attributes" not in artist_data:
-            print(f"⚠️ [Navidrome] 无法获取 ID 为 {real_id} 的歌手详情，返回占位符")
+            print(f"🐛 [DEBUG nav_get_artist_detail] API 返回数据无效或为空，返回错误默认结构。")
             return {"id": id, "name": "未知歌手/ID过时", "biography": "请尝试重新搜索该歌手以更新 ID", "coverArt": id, "similarArtist": [], "similarArtists": []}
         
         attr = artist_data.get("attributes", {})
         name = attr.get("name", "未知歌手")
         
-        desc = (
-            attr.get("description") or 
-            attr.get("editorialNotes", {}).get("standard") or 
-            attr.get("editorialNotes", {}).get("short") or 
-            "暂无简介"
+        artwork = attr.get("artwork") or {}
+        pic_url = apple_api.format_artwork(artwork.get("url", ""))
+
+        desc, similar_artists = await asyncio.gather(
+            apple_api.get_artist_description(real_id, artist_data),
+            apple_api.get_similar_artists(real_id, name)
         )
-        desc = re.sub(r'<[^>]+>', '', desc).strip()
-        
-        pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
-        if not pic_url:
-            pic_url = await apple_api.get_artist_avatar(real_id)
-            if pic_url: NAVIDROME_COVER_MAP[f"artist_{real_id}"] = pic_url
-            
-        similar_artists = await apple_api.get_similar_artists(real_id, name)
+        if not desc:
+            desc = "暂无简介"
         
         for art in similar_artists:
-            if art.get("largeImageUrl"):
-                NAVIDROME_COVER_MAP[art["id"]] = art["largeImageUrl"]
+            if art.get("largeImageUrl"): NAVIDROME_COVER_MAP[art["id"]] = art["largeImageUrl"]
             
-        return {
-            "id": id, "name": name, "biography": desc, "description": desc, 
+        res = {
+            "id": id, "name": name, "biography": desc, "description": desc, "notes": desc, 
             "smallImageUrl": pic_url, "mediumImageUrl": pic_url, "largeImageUrl": pic_url, 
             "image_url": pic_url, "coverArt": f"artist_{real_id}", 
+            "albumCount": 1, "album_count": 1, "songCount": 50, "song_count": 50,
             "similarArtist": similar_artists, "similarArtists": similar_artists
         }
+        
+        apply_starred_status(res, current_user)
+        
+        print(f"✅ [DEBUG nav_get_artist_detail] 即将返回给框架的数据结构 (前 100 字符): {str(res)[:100]}...")
+        print(f"🔍 [DEBUG nav_get_artist_detail] 检查字典内容: id存在: {'id' in res}, biography长度: {len(res.get('biography',''))}, keys: {list(res.keys())}")
+        
+        return res
     except Exception as e:
-        import traceback
-        print(f"❌ [Navidrome] 获取歌手详情崩溃！详细堆栈如下:")
-        traceback.print_exc()
+        print(f"❌ [DEBUG nav_get_artist_detail] 发生未捕获异常: {e}")
         return Response(status_code=503, content=f"Internal Server Error: {str(e)}")
 
 @router.get("/artist/{id}/image")
 async def nav_get_artist_image(id: str):
     try:
-        import re
-        real_id = re.sub(r'\D', '', id)
+        clean_id = id[3:] if id.startswith("ar-") else id
+        if id in NAVIDROME_COVER_MAP:
+            return RedirectResponse(NAVIDROME_COVER_MAP[id])
+        if clean_id in NAVIDROME_COVER_MAP:
+            return RedirectResponse(NAVIDROME_COVER_MAP[clean_id])
+        if clean_id.startswith("similar-"):
+            ...
+            return Response(status_code=404)
+        v_meta = get_virtual_artist_meta(clean_id)
+        if v_meta:
+            pic_url = await get_virtual_artist_cover(v_meta["id"])
+            if pic_url:
+                NAVIDROME_COVER_MAP[id] = pic_url
+                NAVIDROME_COVER_MAP[clean_id] = pic_url
+                return RedirectResponse(pic_url)
+            return Response(status_code=404)
+        real_id = re.sub(r'\D', '', clean_id)
         artist_data = await apple_api.get_artist_detail(real_id)
         pic_url = apple_api.format_artwork(artist_data.get("attributes", {}).get("artwork", {}).get("url", ""))
         if pic_url:
@@ -515,73 +1288,205 @@ async def nav_search_songs(
     request: Request, _start: int = Query(0), _end: int = Query(100), 
     title: str = Query(None), name: str = Query(None), 
     album_id: str = Query(None), album_artist_id: str = Query(None),
-    artist_id: str = Query(None)
+    artist_id: str = Query(None), genre_id: str = Query(None), starred: str = Query(None)
 ):
+    current_user = get_current_user(request)
+    is_starred_req = starred == "true" or request.query_params.get("starred") == "true"
+    if request.query_params.get("_filter"):
+        try:
+            f_json = json.loads(request.query_params.get("_filter"))
+            if str(f_json.get("starred")).lower() == "true":
+                is_starred_req = True
+            if not genre_id and f_json.get("genre_id"):
+                genre_id = str(f_json.get("genre_id"))
+        except: pass
+
+    if is_starred_req:
+        print(f"[DEBUG-Starred-Song] 🟢 开始处理单曲收藏请求. _start={_start}, _end={_end}")
+        async def fetch_star_song(item_id):
+            try:
+                clean_id = item_id.split('_ctx_')[0] if '_ctx_' in item_id else item_id
+                real_id = re.sub(r'\D', '', clean_id)
+                if real_id:
+                    if clean_id.startswith("vido_") or clean_id.startswith("mv_") or clean_id.startswith("nmv_"):
+                        mv_data = await apple_api.get_music_video_detail(real_id)
+                        if mv_data and mv_data.get("attributes"):
+                            rels = mv_data.get("relationships", {})
+                            mv_artist_id = ""
+                            if rels.get("artists", {}).get("data"):
+                                mv_artist_id = str(rels["artists"]["data"][0].get("id", ""))
+                            mv_album_id = f"virtual_mv_album_{mv_artist_id}" if mv_artist_id else "video_album_0"
+                            mapped = map_nav_video(mv_data, album_id=mv_album_id)
+                            mapped["id"] = item_id
+                            mapped["mediaFileId"] = item_id
+                            mapped["songId"] = item_id
+                            return mapped
+                    else:
+                        s = await apple_api.get_song_detail(real_id)
+                        if s: 
+                            mapped = map_nav_song(s, request=request)
+                            mapped["id"] = item_id
+                            mapped["mediaFileId"] = item_id
+                            mapped["songId"] = item_id
+                            return mapped
+            except Exception as e:
+                print(f"[DEBUG-Starred-Song] ❌ 获取单曲 {item_id} 发生异常: {e}")
+                
+            return {
+                "id": item_id, "mediaFileId": item_id, "songId": item_id,
+                "title": "未知单曲", "name": "未知单曲", 
+                "album": "Unknown Album", "albumId": "1", "album_id": "1",
+                "artist": "Unknown Artist", "artistId": "0", "artist_id": "0",
+                "coverArt": item_id, "cover_art": item_id,
+                "isDir": False, "duration": 300, "type": "music"
+            }
+
+        user_stars = GLOBAL_STARRED_CACHE.get(current_user, {})
+        starred_ids = [k for k, v in user_stars.items() if v == "song"]
+        
+        tasks = [fetch_star_song(k) for k in starred_ids]
+        results = await asyncio.gather(*tasks)
+        songs = [r for r in results if r]
+        
+        apply_starred_status(songs, current_user)
+        
+        _sort = request.query_params.get("_sort")
+        _order = request.query_params.get("_order")
+        if _sort:
+            rev = True if str(_order).upper() == "DESC" else False
+            try: songs.sort(key=lambda x: str(x.get(_sort, "")), reverse=rev)
+            except Exception as e: pass
+
+        total_count = len(songs)
+        end_idx = _end if _end > 0 else total_count
+        sliced_songs = songs[_start:end_idx]
+        
+        return create_list_response(sliced_songs, total_count, _start)
+
     songs = []
     try:
-        if album_id and album_id.startswith("virtual_mv_album_"):
-            real_artist_id = album_id.replace("virtual_mv_album_", "")
+        if album_id and (album_id.startswith("virtual_mv_album_") or album_id.startswith("video_album_")):
+            real_artist_id = album_id.replace("virtual_mv_album_", "").replace("video_album_", "")
             display_artist = "Artist"
             try:
                 art = await apple_api.get_artist_detail(real_artist_id)
                 display_artist = art.get("attributes", {}).get("name", "Artist")
             except: pass
-            
-            songs.append({
-                "id": f"vido_{real_artist_id}", "mediaFileId": f"vido_{real_artist_id}", "songId": f"vido_{real_artist_id}",
-                "parent": album_id, "isDir": False, "isVideo": True, "hasVideo": True,
-                "title": "Apple Music Video", "name": "Apple Music Video",
-                "album": "★ Videos ★", "albumId": album_id,
-                "artist": display_artist, "artistId": f"artist_{real_artist_id}",
-                "albumArtist": display_artist, "albumArtistId": f"artist_{real_artist_id}",
-                "trackNumber": 1, "coverArt": f"artist_{real_artist_id}", "duration": 300,
-                "contentType": "video/mp4", "suffix": "mp4", "type": "Video", "mediaType": "Video",
-                "path": f"https://music.apple.com/cn/artist/{real_artist_id}", "size": 30000000,
-                "bitRate": 2000, "year": 2099, "releaseDate": "2099-01-01", "createdAt": "2099-01-01T00:00:00Z"
-            })
-            return create_list_response(songs, len(songs), _start)
+
+            videos_raw = await apple_api.get_artist_music_videos(real_artist_id)
+            total_videos = len(videos_raw)
+            end_idx = _end if _end > 0 else total_videos
+            sliced_videos = videos_raw[_start:end_idx]
+            for idx, v in enumerate(sliced_videos):
+                songs.append(
+                    map_nav_video(v, album_id=album_id, force_artist_name=display_artist, force_artist_id=f"artist_{real_artist_id}", track_num=_start + idx + 1)
+                )
+            apply_starred_status(songs, current_user)
+            return create_list_response(songs, total_videos, _start)
+
+        if album_id and album_id.startswith("virtual_mv_genre_"):
+            curator_id = album_id[len("virtual_mv_genre_"):]
+            content = await apple_api.get_genre_content(curator_id)
+            videos_raw = content.get("videos") or []
+            total_videos = len(videos_raw)
+            end_idx = _end if _end > 0 else total_videos
+            sliced_videos = videos_raw[_start:end_idx]
+            for idx, v in enumerate(sliced_videos):
+                songs.append(map_nav_video(v, album_id=album_id, track_num=_start + idx + 1))
+            apply_starred_status(songs, current_user)
+            return create_list_response(songs, total_videos, _start)
 
         if album_id:
+            if album_id == "1": return create_list_response([], 0, _start)
+            
             real_album_id = album_id.split("_ctx_")[0] if "_ctx_" in album_id else album_id
             ctx_artist_id = f"artist_{album_id.split('_ctx_')[1]}" if "_ctx_" in album_id else None
             
             album_data = await apple_api.get_album_detail(real_album_id)
+            tracks_data = album_data.get("relationships", {}).get("tracks", {}).get("data", [])
+            album_is_atmos = is_atmos_traits(album_data.get("attributes", {}).get("audioTraits", []))
             
             album_rels = album_data.get("relationships", {})
             album_artist_id_raw = None
             if "artists" in album_rels and album_rels["artists"].get("data"):
                 album_artist_id_raw = str(album_rels["artists"]["data"][0].get("id"))
             elif "artistUrl" in album_data.get("attributes", {}):
-                import re
                 m = re.search(r'/artist/(?:[^/]+/)?(\d+)', album_data["attributes"]["artistUrl"])
                 if m: album_artist_id_raw = m.group(1)
             
             fallback_artist_id = ctx_artist_id or (f"artist_{album_artist_id_raw}" if album_artist_id_raw else None)
             
-            tracks_data = album_data.get("relationships", {}).get("tracks", {}).get("data", [])
             end_idx = _end if _end > 0 else len(tracks_data)
             sliced_songs = tracks_data[_start:end_idx]
             
             for s in sliced_songs: 
-                songs.append(map_nav_song(s, default_album_id=album_id, force_artist_id=fallback_artist_id))
+                songs.append(map_nav_song(s, default_album_id=album_id, force_artist_id=fallback_artist_id, request=request, force_atmos=album_is_atmos))
+            
+            apply_starred_status(songs, current_user)
             return create_list_response(songs, len(tracks_data), _start)
                         
         target_artist_id = artist_id if artist_id and artist_id != "0" else album_artist_id
         if target_artist_id and target_artist_id != "0":
+            if target_artist_id.startswith("similar-") or get_virtual_artist_meta(target_artist_id):
+                return create_list_response([], 0, _start)
+
+            real_artist_id = ""
+            art_name = ""
             if target_artist_id.startswith("artist_name_"):
                 art_name = target_artist_id.replace("artist_name_", "")
+                while "%" in art_name:
+                    unquoted = urllib.parse.unquote(art_name)
+                    if unquoted == art_name: break
+                    art_name = unquoted
+                search_res = await apple_api.search(art_name, limit=1, types="artists")
+                if search_res.get("artists"):
+                    real_artist_id = str(search_res["artists"][0]["id"])
             else:
-                import re
                 real_artist_id = re.sub(r'\D', '', target_artist_id)
-                art = await apple_api.get_artist_detail(real_artist_id)
-                art_name = art.get("attributes", {}).get("name", "Unknown")
-            
-            data = await apple_api.search(art_name, limit=50)
-            all_songs = data.get("songs", [])
-            end_idx = _end if _end > 0 else len(all_songs)
+
+            all_songs = await apple_api.get_artist_top_songs(real_artist_id, limit=100) if real_artist_id else []
+            if not all_songs:
+                if not art_name and real_artist_id:
+                    art = await apple_api.get_artist_detail(real_artist_id)
+                    art_name = art.get("attributes", {}).get("name", "Unknown")
+                if art_name:
+                    data = await apple_api.search(art_name, limit=50)
+                    all_songs = data.get("songs", [])
+
+            total_top = len(all_songs)
+            end_idx = _end if _end > 0 else total_top
             sliced_songs = all_songs[_start:end_idx]
-            for s in sliced_songs: songs.append(map_nav_song(s))
-            return create_list_response(songs, len(all_songs), _start)
+            for idx, s in enumerate(sliced_songs):
+                mapped_song = map_nav_song(s, request=request)
+                rank_plays = max(total_top - (_start + idx), 1)
+                mapped_song["playCount"] = rank_plays
+                mapped_song["play_count"] = rank_plays
+                mapped_song["albumArtistId"] = target_artist_id
+                mapped_song["album_artist_id"] = target_artist_id
+                songs.append(mapped_song)
+            
+            apply_starred_status(songs, current_user)
+            return create_list_response(songs, total_top, _start)
+
+        if genre_id:
+            content, all_songs = await asyncio.gather(
+                apple_api.get_genre_content(genre_id),
+                apple_api.get_genre_songs(genre_id, limit=max(_end, 50))
+            )
+            curator_id = content.get("curator_id") or ""
+            mv_album_id = f"virtual_mv_genre_{curator_id}" if curator_id else "video_album_0"
+            videos_raw = content.get("videos") or []
+            combined = [
+                map_nav_video(v, album_id=mv_album_id, track_num=idx + 1)
+                for idx, v in enumerate(videos_raw)
+            ]
+            for s in all_songs:
+                combined.append(map_nav_song(s, request=request))
+            total_gs = len(combined)
+            end_idx = _end if _end > 0 else total_gs
+            songs = combined[_start:end_idx]
+            apply_starred_status(songs, current_user)
+            return create_list_response(songs, total_gs, _start)
             
         search_query = title or name
         if search_query:
@@ -589,29 +1494,51 @@ async def nav_search_songs(
             all_songs = data.get("songs", [])
             end_idx = _end if _end > 0 else len(all_songs)
             sliced_songs = all_songs[_start:end_idx]
-            for s in sliced_songs: songs.append(map_nav_song(s))
+            for s in sliced_songs: 
+                songs.append(map_nav_song(s, request=request))
+            
+            apply_starred_status(songs, current_user)
             return create_list_response(songs, len(all_songs), _start)
             
-        return create_list_response([], 0, _start)
+        return create_list_response([], 200, _start)
     except Exception as e:
         print(f"❌ [Navidrome] 获取单曲/搜索失败: {e}")
-        return create_list_response([], 0, _start)
+        return create_list_response([], 200, _start)
 
 @router.get("/song/{id}")
-async def nav_get_song_detail(id: str):
-    if id.startswith("mv_") or id.startswith("vido_"):
-        real_mv_id = id.replace("mv_", "").replace("vido_", "")
+async def nav_get_song_detail(request: Request, id: str):
+    current_user = get_current_user(request)
+    if id.startswith("mv_") or id.startswith("vido_") or id.startswith("nmv_"):
+        real_mv_id = re.sub(r'\D', '', id)
+        if real_mv_id:
+            try:
+                mv_data = await apple_api.get_music_video_detail(real_mv_id)
+                if mv_data and mv_data.get("attributes"):
+                    rels = mv_data.get("relationships", {})
+                    mv_artist_id = ""
+                    if rels.get("artists", {}).get("data"):
+                        mv_artist_id = str(rels["artists"]["data"][0].get("id", ""))
+                    album_id = f"virtual_mv_album_{mv_artist_id}" if mv_artist_id else "video_album_0"
+                    video_obj = map_nav_video(mv_data, album_id=album_id)
+                    video_obj["id"] = id
+                    video_obj["mediaFileId"] = id
+                    video_obj["songId"] = id
+                    apply_starred_status(video_obj, current_user)
+                    return video_obj
+            except: pass
         display_artist, title_str = "Unknown Artist", f"官方影像_{real_mv_id}"
         return {
             "id": id, "mediaFileId": id, "songId": id,
             "isDir": False, "isVideo": True, "hasVideo": True,
             "title": title_str, "name": title_str,
-            "album": "★ Videos ★", "artist": display_artist,
-            "coverArt": id, "duration": 300, 
+            "album": "★ Videos ★", "album_id": "video_album_0", "albumId": "video_album_0",
+            "artist": display_artist, "artist_id": f"artist_{real_mv_id}", "artistId": f"artist_{real_mv_id}",
+            "coverArt": id, "cover_art": id, 
+            "duration": 300, 
             "contentType": "video/mp4", "suffix": "mp4",
             "type": "Video", "mediaType": "Video",
-            "path": f"https://music.apple.com/cn/song/{real_mv_id}",
-            "size": 50000000, "bitRate": 2000
+            "path": f"https://music.apple.com/{apple_api.storefront}/music-video/{real_mv_id}",
+            "size": 50000000, "bitRate": 2000, "bit_rate": 2000
         }
 
     try:
@@ -619,12 +1546,21 @@ async def nav_get_song_detail(id: str):
         if not real_id: return Response(status_code=404)
         
         song_data = await apple_api.get_song_detail(real_id)
-        song_obj = map_nav_song(song_data)
+        song_obj = map_nav_song(song_data, request=request)
             
         try:
-            lrc_text = await apple_api.get_lyrics(real_id)
+            code_or_quality = str(request.query_params.get("code") or request.query_params.get("quality") or "").strip()
+            is_atmos = (code_or_quality.lower() == "atmos") if code_or_quality else None
+            lrc_text = await apple_api.get_lyrics(real_id, title=song_obj.get("title", ""), artist=song_obj.get("artist", ""), is_atmos=is_atmos)
             if lrc_text:
-                pattern = re.compile(r'\[(\d{2,}):(\d{2})(?:\.(\d{1,3}))?\](.*)')
+                ua = str(request.headers.get("user-agent", "")).lower()
+                client_c = str(request.query_params.get("c", "")).lower()
+                x_nd_client = str(request.headers.get("x-nd-client", "")).lower()
+                
+                is_feishin = "feishin" in ua or "feishin" in client_c or "feishin" in x_nd_client
+                is_symfonium = "symfonium" in ua or "symfonium" in client_c or "symfonium" in x_nd_client
+                
+                pattern = re.compile(r'^\[(\d{2,}):(\d{2})(?:\.(\d{1,3}))?\](.*)')
                 merged_lines = []
                 for line in lrc_text.split('\n'):
                     match = pattern.match(line)
@@ -632,90 +1568,140 @@ async def nav_get_song_detail(id: str):
                         m, s, ms, val = match.groups()
                         ms_val = int((ms or "00").ljust(3, '0')[:3])
                         time_ms = int(m) * 60000 + int(s) * 1000 + ms_val
-                        merged_lines.append({"start": time_ms, "value": val.strip()})
-                
-                if merged_lines:
-                    song_obj["lyrics"] = json.dumps([{"lang": "Apple Music", "line": merged_lines}], ensure_ascii=False)
+                        text_val = val.strip()
+                        
+                        if merged_lines and merged_lines[-1]["start"] == time_ms:
+                            prev_val = merged_lines[-1]["value"]
+                            has_zh_prev = any('\u4e00' <= c <= '\u9fff' for c in prev_val)
+                            has_zh_curr = any('\u4e00' <= c <= '\u9fff' for c in text_val)
+                            
+                            separator = '_BREAK_' if is_feishin else '\u2028'
+                            if is_symfonium:
+                                separator = '\n'
+                            
+                            if has_zh_curr and not has_zh_prev:
+                                merged_lines[-1]["value"] = f"{prev_val}{separator}{text_val}"
+                            elif has_zh_prev and not has_zh_curr:
+                                merged_lines[-1]["value"] = f"{text_val}{separator}{prev_val}"
+                            else:
+                                merged_lines[-1]["value"] = f"{prev_val}{separator}{text_val}"
+                        else:
+                            time_tag = f"[{m}:{s}.{ms or '00'}]"
+                            merged_lines.append({"start": time_ms, "value": text_val, "tag": time_tag})
+                    else:
+                        if line.strip():
+                            merged_lines.append({"start": -1, "value": line.strip(), "tag": ""})
+
+                if is_symfonium:
+                    clean_lines = [{"start": item["start"], "value": item["value"]} for item in merged_lines if item["start"] != -1]
+                    if clean_lines:
+                        song_obj["lyrics"] = json.dumps([{"lang": "Apple Music", "line": clean_lines}], ensure_ascii=False)
+                else:
+                    rebuilt_lrc = []
+                    for item in merged_lines:
+                        if item["start"] == -1:
+                            rebuilt_lrc.append(item["value"])
+                        else:
+                            rebuilt_lrc.append(f"{item['tag']}{item['value']}")
+                    song_obj["lyrics"] = '\n'.join(rebuilt_lrc)
         except Exception as e:
             print(f"[歌词解析警告] ID {real_id} 歌词解析跳过: {e}")
-                
+            
+        apply_starred_status(song_obj, current_user)
+        #print(f"✅  [Navidrome DEBUG] 单曲详情获取完成并注入状态: {id}")
         return song_obj
             
     except Exception as e:
         print(f"❌ [nav_get_song_detail 404 错误] ID {id} 获取失败: {e}")
         return Response(status_code=404)
 
+@router.get("/song/{id}/lyrics")
+async def nav_get_song_lyrics(id: str, request: Request):
+    print(f"🎵 [Navidrome Lyrics API] 请求歌词 ID: {id}")
+    try:
+        real_id = re.sub(r'\D', '', id)
+        if not real_id:
+            return Response(status_code=404)
+        
+        code_or_quality = str(request.query_params.get("code") or request.query_params.get("quality") or "").strip()
+        is_atmos = (code_or_quality.lower() == "atmos") if code_or_quality else None
+        raw_lrc_text = await apple_api.get_lyrics(real_id, is_atmos=is_atmos)
+        
+        if not raw_lrc_text:
+            return JSONResponse({"id": id, "lyrics": [], "structuredLyrics": []})
+
+        structured_lines = []
+        pattern = re.compile(r'^\[(\d{2,}):(\d{2})(?:\.(\d{1,3}))?\](.*)')
+        
+        for line in raw_lrc_text.split('\n'):
+            match = pattern.match(line)
+            if match:
+                m, s, ms, val = match.groups()
+                time_ms = int(m) * 60000 + int(s) * 1000 + int((ms or "00").ljust(3, '0')[:3])
+                text_val = val.strip()
+                
+                if structured_lines and structured_lines[-1]["start"] == time_ms:
+                    prev_val = structured_lines[-1]["value"]
+                    structured_lines[-1]["value"] = f"{prev_val}_BREAK_{text_val}"
+                else:
+                    structured_lines.append({"start": time_ms, "value": text_val})
+        
+        structured_response = {
+            "lang": "zh",
+            "synced": True,
+            "displayOffset": 0,
+            "line": structured_lines
+        }
+
+        return JSONResponse({
+            "id": id,
+            "structuredLyrics": [structured_response]
+        })
+        
+    except Exception as e:
+        print(f"❌ [Navidrome Lyrics API Error]: {e}")
+        return Response(status_code=500)
+
 @router.get("/song/{id}/file")
 async def nav_play_song(request: Request, background_tasks: BackgroundTasks, id: str): 
-    import shutil
-    if id.startswith("vido_") or id.startswith("nmv_") or id.startswith("mv_"): return Response(status_code=404)
+    is_video = id.startswith("vido_") or id.startswith("nmv_") or id.startswith("mv_")
     try:
         real_id = re.sub(r'\D', '', str(id))
         if not real_id: return Response(status_code=404)
-        apple_url = f"https://music.apple.com/{apple_api.storefront}/song/{real_id}"
-        
-        abs_decrypted_path = os.path.abspath(os.path.join(TEMP_DIR, f"{real_id}.m4a"))
-        if os.path.exists(abs_decrypted_path): 
-            return FileResponse(abs_decrypted_path, media_type="audio/mp4", headers={"Accept-Ranges": "bytes"})
-        
-        async with DOWNLOAD_SEMAPHORE:
-            task_out_dir = os.path.abspath(os.path.join(TEMP_DIR, f"task_{real_id}"))
-            if os.path.exists(task_out_dir):
-                shutil.rmtree(task_out_dir, ignore_errors=True)
-                
-            try:
-                downloader_path = os.path.join(GO_CWD_PATH, "downloader")
-                if not os.path.exists(downloader_path):
-                    print(f"❌ [致命错误] 找不到可执行文件: {downloader_path}")
-                    return Response(status_code=503)
-
-                cmd = [
-                    downloader_path, 
-                    "--song",
-                    "--aac", apple_url, 
-                    "--output", task_out_dir
-                ]
-                process = await asyncio.create_subprocess_exec(
-                    *cmd, 
-                    stdout=asyncio.subprocess.PIPE, 
-                    stderr=asyncio.subprocess.PIPE,
-                    cwd=GO_CWD_PATH  
-                )
-                stdout, stderr = await process.communicate()
-                
-                if process.returncode != 0: 
-                    error_msg = stderr.decode('utf-8').strip() or stdout.decode('utf-8').strip()
-                    print(f"❌ [下载解密失败] {error_msg}")
-                    return Response(status_code=503)
-                    
-                found_audio = None
-                for root, _, files in os.walk(task_out_dir):
-                    for f in files:
-                        if f.endswith(('.m4a', '.mp4', '.flac', '.alac')):
-                            found_audio = os.path.join(root, f)
-                            break
-                    if found_audio: break
-                    
-                if found_audio:
-                    shutil.move(found_audio, abs_decrypted_path)
-                    
-            except Exception as e: 
-                print(f"❌ [系统异常] 调用 Downloader 进程崩溃: {e}")
-                return Response(status_code=500)
-            finally:
-                if os.path.exists(task_out_dir):
-                    shutil.rmtree(task_out_dir, ignore_errors=True)
-
-        if os.path.exists(abs_decrypted_path):
-            background_tasks.add_task(delete_after_ttl, abs_decrypted_path, 180)
-            return FileResponse(abs_decrypted_path, media_type="audio/mp4", headers={"Accept-Ranges": "bytes"})
-        else:
-            print(f"❌ [文件未生成] 找不到解密后的音频文件！")
-            return Response(status_code=404)
-            
+        return await handle_apple_stream(request, real_id, background_tasks, is_video=is_video)
     except Exception as e: 
-        return Response(status_code=404)
-    
+        print(f"❌ [Navidrome 解密异常] ID={id}: {e}")
+        return Response(status_code=503)
+
+@router.get("/song/{id}/stream-meta")
+async def nav_song_stream_meta(request: Request, id: str):
+    is_video = id.startswith("vido_") or id.startswith("nmv_") or id.startswith("mv_")
+    try:
+        real_id = re.sub(r'\D', '', str(id))
+        if not real_id: return Response(status_code=404)
+        return await handle_feishin_stream_meta(request, real_id, is_video=is_video)
+    except Exception as e:
+        print(f"❌ [Navidrome 流元数据异常] ID={id}: {e}")
+        return Response(status_code=503)
+
+@router.get("/mv/{id}/meta")
+async def nav_mv_meta(request: Request, id: str):
+    try:
+        real_id = re.sub(r'\D', '', str(id))
+        if not real_id: return Response(status_code=404)
+        return await handle_feishin_mv_meta(request, real_id)
+    except Exception as e:
+        print(f"❌ [Navidrome MV 元数据异常] ID={id}: {e}")
+        return Response(status_code=503)
+
+@router.post("/mv/license")
+async def nav_mv_license(request: Request):
+    try:
+        return await handle_feishin_mv_license(request)
+    except Exception as e:
+        print(f"❌ [Navidrome MV License 异常]: {e}")
+        return JSONResponse(status_code=503, content={"error": str(e)})
+
 @router.get("/user")
 async def nav_get_users(request: Request, _start: int = Query(0)):
     current_user = get_current_user(request)
@@ -774,40 +1760,59 @@ def format_nav_playlist(pl: dict, current_user: str):
     }
 
 @router.get("/playlist")
-async def nav_get_playlists_list(request: Request, _start: int = Query(0), _end: int = Query(0)):
+async def nav_get_playlists_list(request: Request, _start: int = Query(0), _end: int = Query(100)):
     current_user = get_current_user(request)
-    pls = db.get_playlists()
+    pls = db.get_playlists(current_user)
     formatted = [format_nav_playlist(p, current_user) for p in pls]
     
     end_idx = _end if _end > 0 else len(formatted)
     sliced = formatted[_start:end_idx]
     
+    apply_starred_status(sliced, current_user)
     return create_list_response(sliced, len(formatted), _start)
-
 
 @router.get("/playlist/{id}")
 async def nav_get_playlist_detail(request: Request, id: str):
     current_user = get_current_user(request)
-    pl = db.get_playlist(id)
+    pl = db.get_playlist(id, current_user)
     if not pl: return Response(status_code=404)
     return format_nav_playlist(pl, current_user)    
     
 
 @router.get("/playlist/{id}/tracks")
-async def nav_get_playlist_tracks(id: str, _start: int = Query(0)):
+async def nav_get_playlist_tracks(request: Request, id: str, _start: int = Query(0), _end: int = Query(100)):
+    current_user = get_current_user(request)
     tracks = db.get_playlist_tracks(id)
     
+    is_feishin = False
+    ua = str(request.headers.get("user-agent", "")).lower()
+    client_c = str(request.query_params.get("c", "")).lower()
+    if "feishin" in ua or "feishin" in client_c:
+        is_feishin = True
+        
     formatted_tracks = []
     if tracks:
         for t in tracks:
             track_obj = dict(t)
             
-            artist = track_obj.get("artist", "Unknown")
-            album = track_obj.get("album", "Unknown")
-            title = track_obj.get("title", "Unknown")
             song_id = str(track_obj.get("id", ""))
             
-            track_obj["path"] = f"https://music.apple.com/{apple_api.storefront}/song/{song_id}"
+            if song_id.startswith("vido_") or song_id.startswith("mv_") or song_id.startswith("nmv_"):
+                real_mv_id = re.sub(r'\D', '', song_id)
+                cur_path = str(track_obj.get("path") or "")
+                if "/music-video/" not in cur_path:
+                    track_obj["path"] = f"https://music.apple.com/{apple_api.storefront}/music-video/{real_mv_id}"
+                if not track_obj.get("album"):
+                    track_obj["album"] = "★ Videos ★"
+                track_obj["isVideo"] = True
+                track_obj["hasVideo"] = True
+                track_obj["contentType"] = "video/mp4"
+                track_obj["mimeType"] = "video/mp4"
+                track_obj["suffix"] = "mp4"
+                track_obj["type"] = "Video"
+                track_obj["mediaType"] = "Video"
+            else:
+                track_obj["path"] = f"https://music.apple.com/{apple_api.storefront}/song/{song_id}"
             track_obj["mediaFileId"] = song_id
             track_obj["songId"] = song_id
             track_obj["playlistId"] = str(id)
@@ -817,10 +1822,22 @@ async def nav_get_playlist_tracks(id: str, _start: int = Query(0)):
             track_obj["canDelete"] = True
             track_obj["allowedUser"] = True
             track_obj["coverArt"] = song_id 
+            
+            if not is_feishin:
+                for k in ["artists", "composerId", "composer", "work", "grouping", "movementName", "movementNumber"]:
+                    track_obj.pop(k, None)
+                    
+                keys_to_delete = [k for k, v in track_obj.items() if isinstance(v, (dict, list))]
+                for k in keys_to_delete:
+                    track_obj.pop(k, None)
                     
             formatted_tracks.append(track_obj)
             
-    return create_list_response(formatted_tracks, len(formatted_tracks), _start)
+    end_idx = _end if _end > 0 else len(formatted_tracks)
+    sliced = formatted_tracks[_start:end_idx]
+    
+    apply_starred_status(sliced, current_user)
+    return create_list_response(sliced, len(formatted_tracks), _start)
 
 @router.post("/playlist")
 async def nav_create_playlist(request: Request):
@@ -886,15 +1903,18 @@ async def nav_add_tracks_to_playlist(request: Request, id: str):
     
     payload = {}
     song_ids = []
+    album_ids = []
 
     if body_str:
         try:
             payload = json.loads(body_str)
             if isinstance(payload, dict):
                 for key in ["ids", "songIds", "songId", "mediaFileIds", "itemIds", "trackIds", "tracks"]:
-                    if key in payload:
+                    if payload.get(key):
                         song_ids = payload[key]
                         break
+                if payload.get("albumIds"):
+                    album_ids = payload["albumIds"]
             elif isinstance(payload, list):
                 song_ids = payload
         except: pass
@@ -908,41 +1928,94 @@ async def nav_add_tracks_to_playlist(request: Request, id: str):
 
     if isinstance(song_ids, str) or isinstance(song_ids, int):
         song_ids = [song_ids]
+    if isinstance(album_ids, str) or isinstance(album_ids, int):
+        album_ids = [album_ids]
+
+    tracks_to_add = []
 
     if song_ids:
-        real_sids = [re.sub(r'\D', '', str(sid)) for sid in song_ids if re.sub(r'\D', '', str(sid))]
+        raw_sids = [str(sid) for sid in song_ids if re.sub(r'\D', '', str(sid))]
 
-        tracks_to_add = []
-        if real_sids:
+        if raw_sids:
             try:
-                async def fetch_and_map(sid):
+                async def fetch_and_map(raw_sid):
                     try:
-                        s_data = await apple_api.get_song_detail(sid)
-                        return map_nav_song(s_data)
+                        real_sid = re.sub(r'\D', '', raw_sid)
+                        if not real_sid:
+                            return None
+                        if raw_sid.startswith("vido_") or raw_sid.startswith("mv_") or raw_sid.startswith("nmv_"):
+                            mv_data = await apple_api.get_music_video_detail(real_sid)
+                            if mv_data and mv_data.get("attributes"):
+                                rels = mv_data.get("relationships", {})
+                                mv_artist_id = ""
+                                if rels.get("artists", {}).get("data"):
+                                    mv_artist_id = str(rels["artists"]["data"][0].get("id", ""))
+                                mv_album_id = f"virtual_mv_album_{mv_artist_id}" if mv_artist_id else "video_album_0"
+                                video_obj = map_nav_video(mv_data, album_id=mv_album_id)
+                                video_obj["id"] = raw_sid
+                                video_obj["mediaFileId"] = raw_sid
+                                video_obj["songId"] = raw_sid
+                                return video_obj
+                            return None
+                        s_data = await apple_api.get_song_detail(real_sid)
+                        if s_data and s_data.get("attributes"):
+                            return map_nav_song(s_data, request=request)
+                        return None
                     except: return None
 
-                tasks = [fetch_and_map(sid) for sid in real_sids]
+                tasks = [fetch_and_map(sid) for sid in raw_sids]
                 results = await asyncio.gather(*tasks)
-                tracks_to_add = [r for r in results if r]
+                tracks_to_add.extend([r for r in results if r])
                     
             except Exception as e:
                 print(f"❌ [报错] 批量获取歌曲详情失败: {e}")
 
-        if tracks_to_add:
-            db.add_tracks_to_playlist(id, tracks_to_add)
-            print(f"✅ 向歌单增加了 {len(tracks_to_add)} 首歌曲！")
+    if album_ids:
+        for aid in album_ids:
+            aid_str = str(aid)
+            try:
+                if aid_str.startswith("virtual_mv_album_") or aid_str.startswith("video_album_"):
+                    real_artist_id = aid_str.replace("virtual_mv_album_", "").replace("video_album_", "")
+                    display_artist = "Artist"
+                    try:
+                        art = await apple_api.get_artist_detail(real_artist_id)
+                        display_artist = art.get("attributes", {}).get("name", "Artist")
+                    except: pass
+                    videos_raw = await apple_api.get_artist_music_videos(real_artist_id)
+                    for idx, v in enumerate(videos_raw):
+                        tracks_to_add.append(
+                            map_nav_video(v, album_id=aid_str, force_artist_name=display_artist, force_artist_id=f"artist_{real_artist_id}", track_num=idx + 1)
+                        )
+                elif aid_str.startswith("virtual_mv_genre_"):
+                    curator_id = aid_str[len("virtual_mv_genre_"):]
+                    content = await apple_api.get_genre_content(curator_id)
+                    videos_raw = content.get("videos") or []
+                    for idx, v in enumerate(videos_raw):
+                        tracks_to_add.append(map_nav_video(v, album_id=aid_str, track_num=idx + 1))
+                else:
+                    real_album_id = re.sub(r'\D', '', aid_str.split("_ctx_")[0])
+                    if real_album_id:
+                        album_data = await apple_api.get_album_detail(real_album_id)
+                        tracks_data = album_data.get("relationships", {}).get("tracks", {}).get("data", [])
+                        album_is_atmos = is_atmos_traits(album_data.get("attributes", {}).get("audioTraits", []))
+                        for s in tracks_data:
+                            tracks_to_add.append(map_nav_song(s, default_album_id=aid_str, request=request, force_atmos=album_is_atmos))
+            except Exception as e:
+                print(f"❌ [报错] 获取专辑 {aid_str} 曲目失败: {e}")
+
+    if tracks_to_add:
+        db.add_tracks_to_playlist(id, tracks_to_add)
+        print(f"✅ [成功] 批量写入，向歌单增加了 {len(tracks_to_add)} 首歌曲！")
 
     return Response(status_code=200)
 
 @router.get("/video.html")
 async def serve_video_html():
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    return FileResponse(os.path.join(base_dir, "static", "video.html"))
-
-@router.get("/player-feishin.js")
-async def serve_player_feishin_js():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    return FileResponse(os.path.join(base_dir, "static", "player-feishin.js"))
+    mv_html = os.path.join(base_dir, "mv", "video.html")
+    if os.path.exists(mv_html):
+        return FileResponse(mv_html)
+    return Response(status_code=404)
 
 @router.api_route("/custom_lrc.view", methods=["GET", "POST"])
 @router.api_route("/netease_proxy/rest/custom_lrc.view", methods=["GET", "POST"])
@@ -953,8 +2026,9 @@ async def custom_lrc_api(request: Request):
     params = dict(request.query_params)
     title = params.get("title", "").strip()
     artist = params.get("artist", "").strip()
+    code = params.get("code", "").strip()
 
-    if not title or not artist:
+    if not title or not artist or not code:
         raw_qs = request.scope.get("query_string", b"").decode()
         if not title:
             t_match = re.search(r"title=([^&]+)", raw_qs)
@@ -962,6 +2036,16 @@ async def custom_lrc_api(request: Request):
         if not artist:
             a_match = re.search(r"artist=([^&]+)", raw_qs)
             if a_match: artist = unquote(a_match.group(1))
+        if not code:
+            c_match = re.search(r"code=([^&]+)", raw_qs)
+            if c_match: code = unquote(c_match.group(1)).strip()
+
+    is_atmos = code.lower() == "atmos"
+
+    if title:
+        title = re.sub(r'\([TQ]\)\s*', '', title)
+    if artist:
+        artist = re.sub(r'\([TQ]\)\s*', '', artist)
 
     if not title:
         return Response(content="[00:00.00] 等待获取歌曲信息...", media_type="text/plain; charset=utf-8")
@@ -977,39 +2061,72 @@ async def custom_lrc_api(request: Request):
     def similarity(a, b): return SequenceMatcher(None, a, b).ratio()
 
     try:
+        raw_lrc_text = ""
         search_res = await apple_api.search(f"{title} {artist}", limit=20)
         candidates = search_res.get("songs", [])
+
+        if candidates:
+            best_song = None
+            best_score = 0
+            filtered = []
+            target_artist_words = target_artist.split()
+
+            for s in candidates:
+                artist_names = s.get("attributes", {}).get("artistName", "").lower()
+                if target_artist_words:
+                    match_count = sum(1 for w in target_artist_words if w in artist_names)
+                    if match_count >= 1: filtered.append(s)
+
+            if not filtered: filtered = candidates
+
+            for s in filtered:
+                s_name = clean(s.get("attributes", {}).get("name", ""))
+                score = similarity(target_title, s_name)
+                if target_title == s_name: score += 0.5
+                elif target_title in s_name or s_name in target_title: score += 0.2
+                if is_atmos:
+                    traits = s.get("attributes", {}).get("audioTraits") or []
+                    if any(str(t).lower() in ("atmos", "spatial") for t in traits):
+                        score += 0.1
+                if score > best_score: best_score = score; best_song = s
+
+            if best_song and best_score >= 0.55:
+                client_storefront = None
+                headers_param = request.query_params.get("headers", "").lower()
+                sf_map = {
+                    'jp': 'jp', 'ja': 'jp', 'tw': 'tw', 'hant': 'tw', 'hk': 'hk', 'mo': 'mo', 'kr': 'kr', 'ko': 'kr',
+                    'us': 'us', 'gb': 'gb', 'ca': 'ca', 'au': 'au', 'nz': 'nz', 'sg': 'sg', 'my': 'my', 'in': 'in',
+                    'fr': 'fr', 'de': 'de', 'ch': 'ch', 'at': 'at', 'es': 'es', 'mx': 'mx', 'ar': 'ar', 'cl': 'cl',
+                    'co': 'co', 'it': 'it', 'ru': 'ru', 'pt': 'pt', 'br': 'br', 'nl': 'nl', 'se': 'se', 'no': 'no',
+                    'dk': 'dk', 'fi': 'fi', 'pl': 'pl', 'tr': 'tr', 'id': 'id', 'th': 'th', 'vn': 'vn', 'vi': 'vn',
+                    'sa': 'sa', 'ae': 'ae', 'cn': 'cn', 'hans': 'cn'
+                }
+                
+                for key, val in sf_map.items():
+                    if key in headers_param:
+                        client_storefront = val
+                        break
+
+                if not client_storefront and not apple_api.lyrics_lang:
+                    accept_lang = request.headers.get("accept-language", "")
+                    if accept_lang:
+                        match = re.search(r'(?i)[a-z]{2}-([A-Z]{2})', accept_lang)
+                        if match:
+                            client_storefront = match.group(1).lower()
+
+                raw_lrc_text = await apple_api.get_lyrics(str(best_song["id"]), client_storefront, title=title, artist=artist, is_atmos=is_atmos)
+
+        if not raw_lrc_text:
+            raw_lrc_text = await apple_api.netease.search_and_get_lyrics(title, artist)
+
+        if not raw_lrc_text: return Response(content="[00:00.00] 暂无歌词", media_type="text/plain; charset=utf-8")
         
-        if not candidates: 
-            return Response(content=f"[00:00.00] 未找到歌曲: {title}", media_type="text/plain; charset=utf-8")
-
-        best_song = None
-        best_score = 0
-        filtered = []
-        target_artist_words = target_artist.split()
-
-        for s in candidates:
-            artist_names = s.get("attributes", {}).get("artistName", "").lower()
-            if target_artist_words:
-                match_count = sum(1 for w in target_artist_words if w in artist_names)
-                if match_count >= 1: filtered.append(s)
-
-        if not filtered: filtered = candidates
-
-        for s in filtered:
-            s_name = clean(s.get("attributes", {}).get("name", ""))
-            score = similarity(target_title, s_name)
-            if target_title == s_name: score += 0.5
-            elif target_title in s_name or s_name in target_title: score += 0.2
-            if score > best_score: best_score = score; best_song = s
-
-        if not best_song or best_score < 0.55:
-            return Response(content=f"[00:00.00] 匹配失败: {title}", media_type="text/plain; charset=utf-8")
-
-        lrc_text = await apple_api.get_lyrics(str(best_song["id"]))
-        if not lrc_text: return Response(content="[00:00.00] 暂无歌词", media_type="text/plain; charset=utf-8")
-
-        return Response(content=lrc_text, media_type="text/plain; charset=utf-8")
+        try:
+            from subsonic import process_apple_lyrics
+            final_lrc_text = process_apple_lyrics(raw_lrc_text, '\n')
+            return Response(content=final_lrc_text, media_type="text/plain; charset=utf-8")
+        except ImportError:
+            return Response(content=raw_lrc_text, media_type="text/plain; charset=utf-8")
 
     except Exception as e:
         print("歌词API异常:", str(e))
