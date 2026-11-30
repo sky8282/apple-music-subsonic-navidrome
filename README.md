@@ -10,26 +10,32 @@
 ✨ 功能特性
 1. 播放体验：模拟 Subsonic / Navidrome 接口协议，适配第三方音乐客户端。
 
-2. 实时流媒体解密：利用 downloader 或者 go run main.go ，实现下载与本地解密流式转发。
+2. 实时流媒体解密：从 wrapper 获取密钥后 Feishin 内部流式解密 ，非 Feishin 的播放器下载回本地临时文件夹后转发。
 
-3. 元数据：采用 AMP-API + 网页脱壳爬虫 双引擎架构，抓取（US/CN区）歌手简介、封面（强行限制 300x300）及相关艺人。
+3. 元数据：采用 AMP-API + 网页脱壳爬虫 双引擎架构，抓取（US/CN区）歌手简介、封面及相关艺人。
 
-4. 歌词与播放列表：支持双语歌词，支持 SQLite 驱动的云端自建歌单双向同步。
+4. 歌词与播放列表：支持双语歌词（翻译为算法添加逐字时间轴），支持 SQLite 驱动的云端自建歌单双向同步。
 
-5. Bearer Token 管理：自动检测并从苹果网页端获取有效 Bearer Token，支持内存与硬盘双重缓存，过期/失效自动续期。
+5. Bearer Token 管理：自动检测并从苹果网页端获取有效 Bearer Token，过期/失效自动续期。
 
 # 🛠️ 环境要求
 1. Linux / macOS / Windows
 2. Python 3.8+ (用于运行核心桥接服务)
 3. Go 1.18+ (仅用于编译 Go 下载器核心，若已有对应架构的二进制文件则无需安装)
 4. 必须具备苹果解密环境
+* 此桥接服务使用：
+  * wrapper 为 latest 版本：https://github.com/SyngUp/wrapper
+  * wrapper 管理器：https://github.com/sky8282/wrapper-manager-v1
+  * Atoms 可视化与解密使用：https://github.com/itouakirai/am-hook
+  * mpv-joc ：https://github.com/TheM14/mpv-joc
+  * Feishin 原版：https://github.com/jeffvli/feishin
 
 
 
 # 💻 📱 客户端推荐:
 💻 电脑端：
 ```text
-feishin
+Feishin
 ```
 📱 手机端：
 ```text
@@ -54,7 +60,7 @@ feishin
 ```
 ### 1. 安装 Python 依赖：
 ```text
-pip install -r requirements.txt
+pip install -r requirements.txt --break-system-packages
 ```
 ### 2. 配置账号密码：
 user.txt 的文件，请按照 用户名:密码 的格式写入，用于拦截播放器的非法请求，格式如下:
@@ -130,8 +136,8 @@ flowchart TD
 
     %% --- 音频播放分支 ---
     Router -->|"3. 播放请求<br>(/rest/stream)"| Stream
-    Stream -->|"挂起当前 Python 线程<br>唤起外部进程"| Downloader
-    Downloader -->|"下载 + 解密"| Temp
+    Stream -->|"挂起当前 Python 线程<br>唤起进程"| 
+    -->|"下载 + 解密"| Temp
     Temp -->|"▶️ FileResponse<br>(支持 Accept-Ranges)"| Client
 
     %% --- 清理机制 ---
