@@ -136,8 +136,8 @@ flowchart TD
 
     %% --- 音频播放分支 ---
     Router -->|"3. 播放请求<br>(/rest/stream)"| Stream
-    Stream -->|"挂起当前 Python 线程<br>唤起进程"| 
-    -->|"下载 + 解密"| Temp
+    Stream -->|"挂起当前 Python 线程<br>唤起进程"| -->|"下载 + 解密"| Temp
+    
     Temp -->|"▶️ FileResponse<br>(支持 Accept-Ranges)"| Client
 
     %% --- 清理机制 ---
