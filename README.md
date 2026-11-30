@@ -79,7 +79,7 @@ Feishin
 ├── user.txt                  # 用户鉴权账密配置，格式必须为: 账号:密码
 ├── data_cache.json           # 专辑数据缓存文件
 ├── temp_cache/               # 音频临时存放目录，3分钟后自动删除以保持服务器硬盘空间
-└── config.yaml               # 必须填入你的  media-user-token 
+└── config.yaml               # 填入 Apple Music 会员的 Media-User-Token 与网易云 MUSIC_U
 ```
 ### 1. 安装 Python 依赖：
 ```text
