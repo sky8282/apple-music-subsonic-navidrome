@@ -20,6 +20,27 @@
 
 6. Bearer Token 管理：自动检测并从苹果网页端获取有效 Bearer Token，过期/失效自动续期。
 
+7. Apple Music TTML 歌词与网易云曲目评论
+* artist= 歌手名
+* album= 专辑名
+* title= 曲目名
+* duration= 时长
+* songCount= 曲目数量
+* headers= 翻译语言区域 ( 如: headers=cn )
+* 翻译利用算法增加了逐字时间轴
+* 当 Apple Music 歌词获取失败回退获取网易云歌词
+* 需要 Apple Music 会员的 Media-User-Token 与网易云 MUSIC_U
+
+8. 自带歌词 api：
+
+```text
+/rest/ttml.view?title={title}&artist={artist}&album={album}&duration={duration}&headers=cn
+```
+9. 自带网易云曲目评论 api：
+```text
+/rest/ttml.view/comment
+``` 
+
 # 🛠️ 环境要求
 1. Linux / macOS / Windows
 2. Python 3.8+ (用于运行核心桥接服务)
