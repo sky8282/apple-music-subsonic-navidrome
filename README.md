@@ -116,7 +116,7 @@ flowchart TD
     Format["🧩 解析并重组为<br>Subsonic / Navidrome 格式"]
 
     %% 流媒体节点
-    Stream["🌊 流媒体处理<br>(进入 Semaphore )"]
+    Stream["🌊 流媒体处理"]
     Downloader["⚙️ Downloader<br>"]
     Temp["📁 写入 ./temp_cache 目录<br>(生成对应的 .m4a)"]
     Clean["🗑️ 3分钟后自动销毁文件<br>保护服务器硬盘存储"]
