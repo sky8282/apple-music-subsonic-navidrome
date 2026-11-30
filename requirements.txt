@@ -1,8 +1,16 @@
+# 核心 Web 框架与服务器
 fastapi
 uvicorn[standard]
-aiofiles
+pyyaml
+# HTTP 网络请求库 (同步与异步)
 requests
-httpx
+httpx[socks]
+python-multipart
+
+# 网页与 HTML 解析
 beautifulsoup4
-pydantic
+
+# 缓存与数据校验
 cachetools
+pydantic
+wasmtime
