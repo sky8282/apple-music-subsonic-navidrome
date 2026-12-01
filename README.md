@@ -20,7 +20,9 @@
 
 6. Bearer Token 管理：自动检测并从苹果网页端获取有效 Bearer Token，过期/失效自动续期。
 
-7. Apple Music TTML 歌词与网易云曲目评论
+7. 激活空间声场需要加载本项目提供的 mpv ，并在 设置 - 播放 - MPV 可执行文件路径里加载。
+
+8. Apple Music TTML 歌词与网易云曲目评论
 * artist= 歌手名
 * album= 专辑名
 * title= 曲目名
@@ -31,12 +33,12 @@
 * 当 Apple Music 歌词获取失败回退获取网易云歌词
 * 需要 Apple Music 会员的 Media-User-Token 与网易云 MUSIC_U
 
-8. 自带歌词 api：
+9. 自带歌词 api：
 
 ```text
 /rest/ttml.view?title={title}&artist={artist}&album={album}&duration={duration}&headers=cn
 ```
-9. 自带网易云曲目评论 api：
+10. 自带网易云曲目评论 api：
 ```text
 /rest/ttml.view/comment
 ``` 
