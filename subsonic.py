@@ -2526,41 +2526,93 @@ async def get_structured_lyrics(request: Request):
         return build_subsonic_response(error={"code": 0, "message": str(e)}, fmt=fmt)
     
 @app.api_route("/rest/ttml.view", methods=["GET", "POST"])
-@app.api_route("/netease_proxy/rest/ttml.view", methods=["GET", "POST"])
-@app.api_route("/rest/custom_lrc.view", methods=["GET", "POST"])
-@app.api_route("/netease_proxy/rest/custom_lrc.view", methods=["GET", "POST"])
-@app.api_route("/apple_proxy/rest/ttml.view", methods=["GET", "POST"])
 async def custom_lrc_api(request: Request):
-    from urllib.parse import unquote
+    from urllib.parse import unquote_plus
     from difflib import SequenceMatcher
     from fastapi.responses import Response
 
     empty_lrc = "[00:00.00] \n"
     params = dict(request.query_params)
+    id_str = params.get("id", "").strip()
     title = params.get("title", "").strip()
     artist = params.get("artist", "").strip()
+    album = params.get("album", "").strip()
     code = params.get("code", "").strip()
+    quality = params.get("quality", "").strip()
 
-    if not title or not artist or not code:
-        raw_qs = request.scope.get("query_string", b"").decode()
+    if request.method == "POST":
+        try:
+            content_type = request.headers.get("content-type", "")
+            if "application/json" in content_type:
+                body_json = await request.json()
+                id_str = id_str or str(body_json.get("id", "")).strip()
+                title = title or str(body_json.get("title", "")).strip()
+                artist = artist or str(body_json.get("artist", "")).strip()
+                album = album or str(body_json.get("album", "")).strip()
+                code = code or str(body_json.get("code", "")).strip()
+                quality = quality or str(body_json.get("quality", "")).strip()
+            elif "form" in content_type:
+                form_data = await request.form()
+                id_str = id_str or str(form_data.get("id", "")).strip()
+                title = title or str(form_data.get("title", "")).strip()
+                artist = artist or str(form_data.get("artist", "")).strip()
+                album = album or str(form_data.get("album", "")).strip()
+                code = code or str(form_data.get("code", "")).strip()
+                quality = quality or str(form_data.get("quality", "")).strip()
+        except Exception:
+            pass
+
+    if not id_str or not title or not artist or not album or not code or not quality:
+        raw_qs = request.scope.get("query_string", b"").decode("utf-8", errors="ignore")
+        if not id_str:
+            id_match = re.search(r"(?:^|&)id=([^&]+)", raw_qs)
+            if id_match: id_str = unquote_plus(id_match.group(1)).strip()
         if not title:
-            t_match = re.search(r"title=([^&]+)", raw_qs)
-            if t_match: title = unquote(t_match.group(1))
+            t_match = re.search(r"(?:^|&)title=([^&]+)", raw_qs)
+            if t_match: title = unquote_plus(t_match.group(1)).strip()
         if not artist:
-            a_match = re.search(r"artist=([^&]+)", raw_qs)
-            if a_match: artist = unquote(a_match.group(1))
+            a_match = re.search(r"(?:^|&)artist=([^&]+)", raw_qs)
+            if a_match: artist = unquote_plus(a_match.group(1)).strip()
+        if not album:
+            al_match = re.search(r"(?:^|&)album=([^&]+)", raw_qs)
+            if al_match: album = unquote_plus(al_match.group(1)).strip()
         if not code:
-            c_match = re.search(r"code=([^&]+)", raw_qs)
-            if c_match: code = unquote(c_match.group(1)).strip()
+            c_match = re.search(r"(?:^|&)code=([^&]+)", raw_qs)
+            if c_match: code = unquote_plus(c_match.group(1)).strip()
+        if not quality:
+            q_match = re.search(r"(?:^|&)quality=([^&]+)", raw_qs)
+            if q_match: quality = unquote_plus(q_match.group(1)).strip()
 
-    is_atmos = code.lower() == "atmos"
+    code_or_quality = str(code or quality or "").strip()
+    is_atmos = ("atmos" in code_or_quality.lower() or code_or_quality.lower() in ("spatial", "ec-3", "ec3", "ac-4")) if code_or_quality else None
 
     if title:
         title = re.sub(r'\([TQ]\)\s*', '', title)
     if artist:
         artist = re.sub(r'\([TQ]\)\s*', '', artist)
+    if album:
+        album = re.sub(r'\([TQ]\)\s*', '', album)
 
-    if not title:
+    invalid_vals = {
+        "[unknown album]", "unknown album", "未知专辑",
+        "[unknown artist]", "unknown artist", "未知歌手",
+        "[unknown title]", "unknown title", "未知歌曲"
+    }
+    if title.strip().lower() in invalid_vals:
+        title = ""
+    if artist.strip().lower() in invalid_vals:
+        artist = ""
+    if album.strip().lower() in invalid_vals:
+        album = ""
+
+    clean_id_str = str(id_str or "").strip()
+    if clean_id_str.startswith("nav_"):
+        clean_id_str = clean_id_str[4:]
+    if "_ctx_" in clean_id_str:
+        clean_id_str = clean_id_str.split("_ctx_", 1)[0]
+    real_id = clean_id_str if re.fullmatch(r'\d{5,15}', clean_id_str) else ""
+
+    if not title and not real_id:
         return Response(content=empty_lrc, media_type="text/plain; charset=utf-8")
 
     def clean(text):
@@ -2568,65 +2620,107 @@ async def custom_lrc_api(request: Request):
         text = re.sub(r'\(.*?\)|\[.*?\]', '', text)
         return " ".join(text.split()).lower()
 
-    target_title, target_artist = clean(title), clean(artist)
+    def split_artist_tokens(text):
+        return [w for w in re.split(r'[\s/／,，&、;；]+', text) if w]
+
+    target_title, target_artist, target_album = clean(title), clean(artist), clean(album)
     def similarity(a, b): return SequenceMatcher(None, a, b).ratio()
 
     try:
+        client_storefront = None
+        headers_param = request.query_params.get("headers", "").strip().lower()
+        sf_map = {
+            'jp': 'jp', 'ja': 'jp', 'tw': 'tw', 'hant': 'tw', 'hk': 'hk', 'mo': 'mo', 'kr': 'kr', 'ko': 'kr',
+            'us': 'us', 'gb': 'gb', 'ca': 'ca', 'au': 'au', 'nz': 'nz', 'sg': 'sg', 'my': 'my', 'in': 'in',
+            'fr': 'fr', 'de': 'de', 'ch': 'ch', 'at': 'at', 'es': 'es', 'mx': 'mx', 'ar': 'ar', 'cl': 'cl',
+            'co': 'co', 'it': 'it', 'ru': 'ru', 'pt': 'pt', 'br': 'br', 'nl': 'nl', 'se': 'se', 'no': 'no',
+            'dk': 'dk', 'fi': 'fi', 'pl': 'pl', 'tr': 'tr', 'id': 'id', 'th': 'th', 'vn': 'vn', 'vi': 'vn',
+            'sa': 'sa', 'ae': 'ae', 'cn': 'cn', 'hans': 'cn'
+        }
+
+        def parse_sf_from_lang(raw_val):
+            for item in raw_val.split(','):
+                head = item.split(';', 1)[0].strip()
+                for token in head.split():
+                    for part in reversed(re.split(r'[-_]', token)):
+                        cleaned = re.sub(r'[^a-z0-9]', '', part)
+                        if cleaned in sf_map:
+                            return sf_map[cleaned]
+            m_bcp = re.search(r'(?i)\b[a-z]{2,3}(?:-[a-z]{4})?-([a-z]{2})\b', raw_val)
+            if m_bcp:
+                return m_bcp.group(1).lower()
+            return None
+
+        if headers_param:
+            m_hdr = re.search(r'''(?i)(?:accept-language|storefront|locale|lang|region|country)["']?\s*[:=]\s*["']?([^"'\r\n}&]+)''', headers_param)
+            if m_hdr:
+                client_storefront = parse_sf_from_lang(m_hdr.group(1))
+            elif ':' not in headers_param and '=' not in headers_param:
+                client_storefront = parse_sf_from_lang(headers_param)
+
+        if not client_storefront and not apple_api.lyrics_lang:
+            accept_lang = request.headers.get("accept-language", "").lower()
+            if accept_lang:
+                client_storefront = parse_sf_from_lang(accept_lang)
+
         raw_lrc_text = ""
-        search_res = await apple_api.search(f"{title} {artist}", limit=20)
-        candidates = search_res.get("songs", [])
+        if real_id:
+            raw_lrc_text = await apple_api.get_lyrics(real_id, client_storefront, title=title, artist=artist, is_atmos=is_atmos)
+        else:
+            search_queries = []
+            full_query = f"{title} {artist} {album}".strip()
+            if full_query:
+                search_queries.append(full_query)
+            if target_album:
+                short_query = f"{title} {artist}".strip()
+                if short_query and short_query not in search_queries:
+                    search_queries.append(short_query)
 
-        if candidates:
-            best_song, best_score = None, 0
-            filtered = []
-            target_artist_words = target_artist.split()
+            target_artist_words = split_artist_tokens(target_artist)
+            best_id = ""
 
-            for s in candidates:
-                artist_names = s.get("attributes", {}).get("artistName", "").lower()
-                if target_artist_words:
-                    match_count = sum(1 for w in target_artist_words if w in artist_names)
-                    if match_count >= 1: filtered.append(s)
+            for search_query in search_queries:
+                search_res = await apple_api.search(search_query, limit=20, types="songs")
+                candidates = search_res.get("songs", [])
+                if not candidates:
+                    continue
 
-            if not filtered: filtered = candidates
+                filtered = []
+                for s in candidates:
+                    artist_names = s.get("attributes", {}).get("artistName", "").lower()
+                    if target_artist_words:
+                        match_count = sum(1 for w in target_artist_words if w in artist_names)
+                        if match_count >= 1: filtered.append(s)
 
-            for s in filtered:
-                s_name = clean(s.get("attributes", {}).get("name", ""))
-                score = similarity(target_title, s_name)
-                if target_title == s_name: score += 0.5
-                elif target_title in s_name or s_name in target_title: score += 0.2
-                if is_atmos:
-                    traits = s.get("attributes", {}).get("audioTraits") or []
-                    if any(str(t).lower() in ("atmos", "spatial") for t in traits):
-                        score += 0.1
-                if score > best_score: best_score, best_song = score, s
+                if not filtered: filtered = candidates
 
-            if best_song and best_score >= 0.55:
-                client_storefront = None
-                headers_param = request.query_params.get("headers", "").lower()
-                sf_map = {
-                    'jp': 'jp', 'ja': 'jp', 'tw': 'tw', 'hant': 'tw', 'hk': 'hk', 'mo': 'mo', 'kr': 'kr', 'ko': 'kr',
-                    'us': 'us', 'gb': 'gb', 'ca': 'ca', 'au': 'au', 'nz': 'nz', 'sg': 'sg', 'my': 'my', 'in': 'in',
-                    'fr': 'fr', 'de': 'de', 'ch': 'ch', 'at': 'at', 'es': 'es', 'mx': 'mx', 'ar': 'ar', 'cl': 'cl',
-                    'co': 'co', 'it': 'it', 'ru': 'ru', 'pt': 'pt', 'br': 'br', 'nl': 'nl', 'se': 'se', 'no': 'no',
-                    'dk': 'dk', 'fi': 'fi', 'pl': 'pl', 'tr': 'tr', 'id': 'id', 'th': 'th', 'vn': 'vn', 'vi': 'vn',
-                    'sa': 'sa', 'ae': 'ae', 'cn': 'cn', 'hans': 'cn'
-                }
-                
-                for key, val in sf_map.items():
-                    if key in headers_param:
-                        client_storefront = val
-                        break
+                best_song, best_score = None, 0.0
+                for s in filtered:
+                    s_attr = s.get("attributes", {})
+                    s_name = clean(s_attr.get("name", ""))
+                    s_album = clean(s_attr.get("albumName", ""))
+                    score = similarity(target_title, s_name)
+                    if target_title == s_name: score += 0.5
+                    elif target_title in s_name or s_name in target_title: score += 0.2
+                    if target_album:
+                        if target_album == s_album: score += 0.5
+                        elif target_album in s_album or s_album in target_album: score += 0.2
+                    cand_id = str(s.get("id", ""))
+                    cand_atmos = is_atmos if is_atmos is not None else stream_engine.is_track_atmos(cand_id)
+                    if cand_atmos:
+                        traits = s_attr.get("audioTraits") or []
+                        if any(str(t).lower() in ("atmos", "spatial") for t in traits):
+                            score += 0.1
+                    if score > best_score: best_score, best_song = score, s
 
-                if not client_storefront and not apple_api.lyrics_lang:
-                    accept_lang = request.headers.get("accept-language", "")
-                    if accept_lang:
-                        match = re.search(r'(?i)[a-z]{2}-([A-Z]{2})', accept_lang)
-                        if match:
-                            client_storefront = match.group(1).lower()
+                if best_song and best_score >= 0.55:
+                    best_id = str(best_song["id"])
+                    break
 
-                raw_lrc_text = await apple_api.get_lyrics(str(best_song["id"]), client_storefront, title=title, artist=artist, is_atmos=is_atmos)
+            if best_id:
+                raw_lrc_text = await apple_api.get_lyrics(best_id, client_storefront, title=title, artist=artist, is_atmos=is_atmos)
 
-        if not raw_lrc_text:
+        if not raw_lrc_text and title:
             raw_lrc_text = await apple_api.netease.search_and_get_lyrics(title, artist)
 
         if not raw_lrc_text: return Response(content=empty_lrc, media_type="text/plain; charset=utf-8")
