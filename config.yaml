@@ -22,7 +22,7 @@ WORKER_NODES:
 developerToken: "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ.eyJpc3MiOiJBTVBXZWJQbGF5IiwiaWF0IjoxNzkzOTAwNzA4LCJleHAiOjE3OTk5NDg3MDgsInJvb3RfaHR0cHNfb3JpZ2luIjpbImFwcGxlLmNvbSJdfQ.7L-PYJHjO8PpFdhKS-OSkf_snyFvg5cq-JDERUs_N_UcUX9Vk0kf1WLatgDeEvhB_Arg1b5Tl-99G1v6hUwH0A"
 developerTokenExpiresAt: 1795415264.711757
 # ----------------------------------------------------------------
-# wrapper 对应的 ip 和 端口
+# 解密后端对应的 ip 和 端口
 wrapper:
   host: "127.0.0.1"
   port: 7111
