@@ -1,11 +1,18 @@
+# pip install -r requirements.txt --break-system-packages
+
 # 核心 Web 框架与服务器
 fastapi
 uvicorn[standard]
 pyyaml
-# HTTP 网络请求库 (同步与异步)
+python-multipart
+
+# HTTP 网络请求库 (同步与异步 + SOCKS5)
 requests
 httpx[socks]
-python-multipart
+
+# 硬件加速 AES 解密 (OpenSSL) 与 Rinha (Crypto)
+cryptography
+pycryptodome
 
 # 网页与 HTML 解析
 beautifulsoup4
@@ -13,4 +20,3 @@ beautifulsoup4
 # 缓存与数据校验
 cachetools
 pydantic
-wasmtime
