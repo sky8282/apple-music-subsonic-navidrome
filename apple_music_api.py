@@ -6,17 +6,19 @@ import yaml
 import time
 import json
 import httpx
+import base64
 import random
 import socket
+import struct
+import sqlite3
 import asyncio
 import requests
-import wasmtime
 import threading
 import urllib.parse
+import xml.etree.ElementTree as ET
 
 from bs4 import BeautifulSoup
 from difflib import SequenceMatcher
-import xml.etree.ElementTree as ET
 from cachetools import LRUCache, TTLCache
 from typing import Dict, List, Any, Optional
 
@@ -25,6 +27,8 @@ try:
         _conf = yaml.safe_load(f) or {}
         WRAPPER_HOST = _conf.get("wrapper", {}).get("host", "127.0.0.1")
         WRAPPER_PORT = _conf.get("wrapper", {}).get("port", 7111)
+        WRAPPER_URL = str(_conf.get("wrapper", {}).get("url", "") or "").strip().rstrip("/")
+        WRAPPER_DEVICE_ID = str(_conf.get("wrapper", {}).get("device_id", "") or "").strip()
         _stream_conf = _conf.get("stream", {})
         STREAM_QUALITY = str(_stream_conf.get("quality", "lossless") or "lossless").strip().lower()
         FALLBACK_QUALITY = _stream_conf.get("fallback_quality", "lossless")
@@ -38,6 +42,8 @@ try:
 except Exception:
     WRAPPER_HOST = "127.0.0.1"
     WRAPPER_PORT = 7111
+    WRAPPER_URL = ""
+    WRAPPER_DEVICE_ID = ""
     STREAM_QUALITY = "lossless"
     FALLBACK_QUALITY = "lossy-stereo"
     STOREFRONT_REGIONS = ["us", "cn", "hk", "jp"]
@@ -50,7 +56,6 @@ except Exception:
 
 FIXED_KEY_URI = "skd://itunes.apple.com/P000000000/s1/e1"
 M3U_LOCK = threading.Lock()
-WASM_LOCK = threading.Lock()
 
 class NeteaseAPI:
     NETEASE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/120.0.0.0 NeteaseMusicDesktop/3.0.0"
@@ -749,6 +754,23 @@ class AppleMusicAPI:
             return self.token
 
     def _fetch_tokens_from_wrapper(self):
+        def _fetch_http():
+            base = WRAPPER_URL or (WRAPPER_HOST.rstrip("/") if str(WRAPPER_HOST).startswith(("http://", "https://")) else f"http://{WRAPPER_HOST}:{WRAPPER_PORT}")
+            try:
+                resp = requests.get(f"{base}/token", timeout=15.0)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if isinstance(payload, dict) and payload.get("code", 0) == 0:
+                        data = payload.get("data", payload)
+                        if isinstance(data, dict):
+                            return data
+            except Exception as e:
+                print(f"⚠️ [TOKEN] 请求 wrapper HTTP /token 失败: {e}")
+            return {}
+
+        if WRAPPER_URL or str(WRAPPER_HOST).startswith(("http://", "https://")):
+            return _fetch_http()
+
         s = None
         try:
             s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -763,9 +785,10 @@ class AppleMusicAPI:
                 resp += chunk
             if b"\r\n\r\n" in resp:
                 body = resp.split(b"\r\n\r\n", 1)[1]
-                data = json.loads(body.decode("utf-8", errors="ignore"))
-                if isinstance(data, dict):
-                    return data
+                if body.strip():
+                    data = json.loads(body.decode("utf-8", errors="ignore"))
+                    if isinstance(data, dict):
+                        return data
         except Exception as e:
             print(f"⚠️ [TOKEN] 请求 wrapper ACC 协议失败: {e}")
         finally:
@@ -774,7 +797,7 @@ class AppleMusicAPI:
                     s.close()
                 except Exception:
                     pass
-        return {}
+        return _fetch_http()
 
     def _get_media_user_token(self, target_storefront: str = "us"):
         device_data = self._fetch_tokens_from_wrapper()
@@ -4640,113 +4663,427 @@ class AppleMusicAPI:
             return self._format_line_time(secs)
         return "[00:00.00]"
 
-class AmWasmDecryptor:
-    MAX_TEMPLATES = 16
+try:
+    from cryptography.hazmat.primitives.ciphers import Cipher as _AesCipher, algorithms as _AesAlgorithms, modes as _AesModes
+    _AES_BACKEND = "cryptography"
+except Exception:
+    _AesCipher = None
+    _AesAlgorithms = None
+    _AesModes = None
+    try:
+        from Crypto.Cipher import AES as _PyCryptoAES
+        _AES_BACKEND = "pycryptodome"
+    except Exception:
+        _PyCryptoAES = None
+        _AES_BACKEND = ""
 
-    def __init__(self):
-        self.wasm_path = "hook.wasm" if os.path.exists("hook.wasm") else os.path.join("assets", "hook.wasm")
-        self.engine = wasmtime.Engine()
-        self.module = None
-        self.store = None
-        self.exports = None
-        self.templates = {}
 
-    def _ensure_loaded(self):
-        if self.exports is not None:
-            return
-        if not os.path.exists(self.wasm_path):
-            raise RuntimeError(f"找不到解密核心文件: {self.wasm_path}")
-        self.module = wasmtime.Module.from_file(self.engine, self.wasm_path)
-        self.store = wasmtime.Store(self.engine)
-        instance = wasmtime.Instance(self.store, self.module, [])
-        self.exports = instance.exports(self.store)
-        self.templates.clear()
+def _aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
+    if _AES_BACKEND == "cryptography":
+        dec = _AesCipher(_AesAlgorithms.AES(key), _AesModes.CBC(iv)).decryptor()
+        return dec.update(data) + dec.finalize()
+    if _AES_BACKEND == "pycryptodome":
+        return _PyCryptoAES.new(key, _PyCryptoAES.MODE_CBC, iv).decrypt(data)
+    raise RuntimeError("缺少 cryptography 或 pycryptodome，无法执行 AES-128-CBC 解密")
 
-    def _last_error(self):
-        err_ptr = self.exports["hook_error_ptr"](self.store)
-        err_len = self.exports["hook_error_len"](self.store)
-        raw = self.exports["memory"].read(self.store, err_ptr, err_ptr + err_len)
-        return bytes(raw).decode("utf-8", errors="replace")
 
-    def _in_wasm(self, data: bytes, fn):
-        length = len(data)
-        ptr = self.exports["hook_alloc"](self.store, length)
-        try:
-            self.exports["memory"].write(self.store, data, ptr)
-            fn(ptr, length)
-            return bytes(self.exports["memory"].read(self.store, ptr, ptr + length))
-        finally:
-            self.exports["hook_free"](self.store, ptr, length)
+def _iter_mp4_boxes(mv: memoryview, start: int, end: int):
+    pos = start
+    while pos + 8 <= end:
+        size = struct.unpack_from(">I", mv, pos)[0]
+        box_type = bytes(mv[pos + 4:pos + 8])
+        hdr = 8
+        if size == 1:
+            if pos + 16 > end:
+                break
+            size = struct.unpack_from(">Q", mv, pos + 8)[0]
+            hdr = 16
+        elif size == 0:
+            size = end - pos
+        if size < hdr or pos + size > end:
+            break
+        yield box_type, pos, pos + hdr, pos + size
+        pos += size
 
-    def _get_template_handle(self, key: str, template_json):
-        if key == "fixed":
-            return self.exports["hook_fixed_template"](self.store)
-        if key in self.templates:
-            return self.templates[key]
-        if not template_json:
-            raise RuntimeError("缺少解密模板 JSON")
 
-        if isinstance(template_json, dict):
-            template_json = json.dumps(template_json)
-        json_bytes = str(template_json).encode("utf-8")
-        handle_box = [0]
+def _parse_senc_box(mv: memoryview, c_start: int, c_end: int, default_iv: bytes):
+    if c_start + 8 > c_end:
+        return None
+    flags = int.from_bytes(mv[c_start + 1:c_start + 4], "big")
+    sample_count = struct.unpack_from(">I", mv, c_start + 4)[0]
+    if sample_count == 0:
+        return []
+    body_start = c_start + 8
+    if not (flags & 0x02):
+        rem = c_end - body_start
+        if rem == sample_count * 16:
+            return [(bytes(mv[body_start + i * 16:body_start + (i + 1) * 16]), None) for i in range(sample_count)]
+        if rem == sample_count * 8:
+            return [(bytes(mv[body_start + i * 8:body_start + (i + 1) * 8]) + b"\x00" * 8, None) for i in range(sample_count)]
+        return [(default_iv, None)] * sample_count
+    for iv_len in (0, 16, 8):
+        p = body_start
+        entries = []
+        ok = True
+        for _ in range(sample_count):
+            if p + iv_len + 2 > c_end:
+                ok = False
+                break
+            if iv_len == 16:
+                s_iv = bytes(mv[p:p + 16])
+            elif iv_len == 8:
+                s_iv = bytes(mv[p:p + 8]) + b"\x00" * 8
+            else:
+                s_iv = default_iv
+            p += iv_len
+            sub_cnt = struct.unpack_from(">H", mv, p)[0]
+            p += 2
+            if p + sub_cnt * 6 > c_end:
+                ok = False
+                break
+            subs = []
+            for _ in range(sub_cnt):
+                clear_len, enc_len = struct.unpack_from(">HI", mv, p)
+                p += 6
+                subs.append((clear_len, enc_len))
+            entries.append((s_iv, subs))
+        if ok and p == c_end:
+            return entries
+    return None
 
-        def _load(ptr, length):
-            handle_box[0] = self.exports["hook_template_load"](self.store, ptr, length)
 
-        self._in_wasm(json_bytes, _load)
-        handle = handle_box[0]
-        if not handle:
-            raise RuntimeError(f"解析解密模板失败: {self._last_error()}")
+def _patch_sample_entry_in_place(mv: memoryview, ebtype: bytes, ebstart: int, ecstart: int, ebend: int):
+    if ebtype == b"encv":
+        child_offset = 78
+    else:
+        child_offset = 28
+        if ecstart + 10 <= ebend:
+            ver = struct.unpack_from(">H", mv, ecstart + 8)[0]
+            if ver == 1:
+                child_offset = 44
+            elif ver == 2:
+                child_offset = 64
 
-        self.templates[key] = handle
-        if max(len(self.templates), self.MAX_TEMPLATES) != self.MAX_TEMPLATES:
-            old_key = next(iter(self.templates))
-            old_handle = self.templates.pop(old_key)
-            self.exports["hook_template_free"](self.store, old_handle)
-        return handle
+    orig_fmt = None
+    for ctype, cbstart, ccstart, cbend in _iter_mp4_boxes(mv, ecstart + child_offset, ebend):
+        if ctype == b"sinf":
+            for stype, _, scstart, sbend in _iter_mp4_boxes(mv, ccstart, cbend):
+                if stype == b"frma" and scstart + 4 <= sbend:
+                    orig_fmt = bytes(mv[scstart:scstart + 4])
+                    break
+            mv[cbstart + 4:cbstart + 8] = b"free"
 
-    def patch_init(self, buf: bytes):
-        with WASM_LOCK:
-            self._ensure_loaded()
-            try:
-                return self._in_wasm(buf, lambda ptr, length: self.exports["hook_patch_init"](self.store, ptr, length))
-            except wasmtime.WasmtimeError:
-                self.exports = None
-                raise
+    if orig_fmt:
+        mv[ebstart + 4:ebstart + 8] = orig_fmt
 
-    def decrypt_fragment(self, buf: bytes, key, template_json, init_bytes=None):
-        with WASM_LOCK:
-            self._ensure_loaded()
-            try:
-                handle = self._get_template_handle(key, template_json) if key else 0
 
-                def _process(ptr, length):
-                    if handle:
-                        ok = self.exports["hook_decrypt_fragment"](self.store, handle, ptr, length)
-                        if not ok:
-                            raise RuntimeError(f"解密分片失败: {self._last_error()}")
-                    if init_bytes:
-                        def _repair(init_ptr, init_len):
-                            ok_alac = self.exports["hook_repair_alac"](self.store, ptr, length, init_ptr, init_len)
-                            if not ok_alac:
-                                raise RuntimeError(f"修复 ALAC 失败: {self._last_error()}")
-                        self._in_wasm(init_bytes, _repair)
+def _patch_init_container_in_place(mv: memoryview, start: int, end: int):
+    for btype, bstart, cstart, bend in _iter_mp4_boxes(mv, start, end):
+        if btype == b"pssh":
+            mv[bstart + 4:bstart + 8] = b"free"
+        elif btype == b"stsd" and cstart + 8 <= bend:
+            entry_count = struct.unpack_from(">I", mv, cstart + 4)[0]
+            seen = 0
+            for ebtype, ebstart, ecstart, ebend in _iter_mp4_boxes(mv, cstart + 8, bend):
+                if ebtype in (b"enca", b"encv"):
+                    _patch_sample_entry_in_place(mv, ebtype, ebstart, ecstart, ebend)
+                seen += 1
+                if seen >= entry_count:
+                    break
+        elif btype in (b"moov", b"trak", b"mdia", b"minf", b"stbl"):
+            _patch_init_container_in_place(mv, cstart, bend)
 
-                return self._in_wasm(buf, _process)
-            except wasmtime.WasmtimeError:
-                self.exports = None
-                raise
+
+def _patch_init_mp4(raw_init: bytes) -> bytes:
+    data = bytearray(raw_init)
+    mv = memoryview(data)
+    _patch_init_container_in_place(mv, 0, len(data))
+    mv.release()
+    return bytes(data)
+
+
+def _decrypt_fmp4_cbcs(raw_seg: bytes, key: bytes, iv: bytes) -> bytes:
+    data = bytearray(raw_seg)
+    mv = memoryview(data)
+    pending_trafs = []
+    for btype, bstart, cstart, bend in _iter_mp4_boxes(mv, 0, len(data)):
+        if btype == b"moof":
+            pending_trafs = []
+            for mtype, _, mcstart, mbend in _iter_mp4_boxes(mv, cstart, bend):
+                if mtype != b"traf":
+                    continue
+                default_sample_size = 0
+                truns = []
+                senc_entries = None
+                enc_box_starts = []
+                for ttype, tbstart, tcstart, tbend in _iter_mp4_boxes(mv, mcstart, mbend):
+                    if ttype == b"tfhd" and tcstart + 8 <= tbend:
+                        flags = int.from_bytes(mv[tcstart + 1:tcstart + 4], "big")
+                        p = tcstart + 8
+                        if flags & 0x000001:
+                            p += 8
+                        if flags & 0x000002:
+                            p += 4
+                        if flags & 0x000008:
+                            p += 4
+                        if (flags & 0x000010) and p + 4 <= tbend:
+                            default_sample_size = struct.unpack_from(">I", mv, p)[0]
+                    elif ttype == b"trun" and tcstart + 8 <= tbend:
+                        flags = int.from_bytes(mv[tcstart + 1:tcstart + 4], "big")
+                        sample_count = struct.unpack_from(">I", mv, tcstart + 4)[0]
+                        p = tcstart + 8
+                        data_offset = None
+                        if (flags & 0x000001) and p + 4 <= tbend:
+                            data_offset = struct.unpack_from(">i", mv, p)[0]
+                            p += 4
+                        if flags & 0x000004:
+                            p += 4
+                        has_dur = bool(flags & 0x000100)
+                        has_size = bool(flags & 0x000200)
+                        has_flags = bool(flags & 0x000400)
+                        has_cto = bool(flags & 0x000800)
+                        sizes = []
+                        for _ in range(sample_count):
+                            if has_dur:
+                                p += 4
+                            if has_size and p + 4 <= tbend:
+                                sz = struct.unpack_from(">I", mv, p)[0]
+                                p += 4
+                            else:
+                                sz = None
+                            if has_flags:
+                                p += 4
+                            if has_cto:
+                                p += 4
+                            sizes.append(sz)
+                        truns.append((data_offset, sizes))
+                    elif ttype == b"senc":
+                        senc_entries = _parse_senc_box(mv, tcstart, tbend, iv)
+                        enc_box_starts.append(tbstart)
+                    elif ttype in (b"saiz", b"saio"):
+                        enc_box_starts.append(tbstart)
+                    elif ttype == b"uuid" and tcstart + 16 <= tbend and bytes(mv[tcstart:tcstart + 4]) == b"\xa2\x39\x4f\x52":
+                        senc_entries = _parse_senc_box(mv, tcstart + 16, tbend, iv)
+                        enc_box_starts.append(tbstart)
+                for eb_start in enc_box_starts:
+                    mv[eb_start + 4:eb_start + 8] = b"free"
+                pending_trafs.append((bstart, default_sample_size, truns, senc_entries))
+        elif btype == b"mdat" and pending_trafs:
+            cursor = cstart
+            for moof_start, default_sample_size, truns, senc_entries in pending_trafs:
+                senc_idx = 0
+                for data_offset, sizes in truns:
+                    if data_offset is not None and cstart <= moof_start + data_offset <= bend:
+                        pos = moof_start + data_offset
+                    else:
+                        pos = cursor
+                    for raw_sz in sizes:
+                        sz = default_sample_size if raw_sz is None else raw_sz
+                        if sz <= 0 or pos + sz > bend:
+                            pos += max(sz, 0)
+                            senc_idx += 1
+                            continue
+                        if senc_entries is not None and senc_idx < len(senc_entries):
+                            s_iv, subs = senc_entries[senc_idx]
+                        else:
+                            s_iv, subs = iv, None
+                        if subs:
+                            sp = pos
+                            for clear_len, enc_len in subs:
+                                sp += clear_len
+                                blk = (enc_len // 16) * 16
+                                if blk > 0 and sp + blk <= pos + sz:
+                                    mv[sp:sp + blk] = _aes_cbc_decrypt(key, s_iv, bytes(mv[sp:sp + blk]))
+                                sp += enc_len
+                        else:
+                            blk = (sz // 16) * 16
+                            if blk > 0:
+                                mv[pos:pos + blk] = _aes_cbc_decrypt(key, s_iv, bytes(mv[pos:pos + blk]))
+                        pos += sz
+                        senc_idx += 1
+                    cursor = pos
+            pending_trafs = []
+    mv.release()
+    return bytes(data)
 
 
 class AppleStreamEngine:
     def __init__(self, api: AppleMusicAPI):
         self.api = api
-        self.wasm = AmWasmDecryptor()
         self.track_cache = TTLCache(maxsize=256, ttl=600)
         self.template_cache = TTLCache(maxsize=512, ttl=1800)
         self.init_cache = LRUCache(maxsize=256)
         self.mv_meta_cache = TTLCache(maxsize=128, ttl=600)
+        self.key_db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fairplay_keys.db")
+        self.key_db_lock = threading.Lock()
+        self.key_fetch_lock = threading.Lock()
+        self.key1_lock = threading.Lock()
+        self.key1_cache = {}
+        self.aes_key_cache = LRUCache(maxsize=2048)
+        self._init_key_db()
+        if WRAPPER_DEVICE_ID:
+            try:
+                self._get_or_derive_key1(WRAPPER_DEVICE_ID)
+            except Exception:
+                pass
+
+    def _init_key_db(self):
+        with self.key_db_lock:
+            conn = sqlite3.connect(self.key_db_path)
+            try:
+                conn.execute("PRAGMA journal_mode=WAL")
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS fairplay_keys ("
+                    "key_uri TEXT PRIMARY KEY, "
+                    "adam_id TEXT, "
+                    "key_hex TEXT NOT NULL, "
+                    "iv_hex TEXT NOT NULL, "
+                    "device_id TEXT, "
+                    "updated_at REAL NOT NULL)"
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _load_aes_key_from_db(self, key_uri: str):
+        with self.key_db_lock:
+            conn = sqlite3.connect(self.key_db_path)
+            try:
+                row = conn.execute(
+                    "SELECT key_hex, iv_hex FROM fairplay_keys WHERE key_uri = ?",
+                    (key_uri,)
+                ).fetchone()
+                if row and row[0] and row[1]:
+                    return bytes.fromhex(row[0]), bytes.fromhex(row[1])
+            finally:
+                conn.close()
+        return None
+
+    def _save_aes_key_to_db(self, adam_id: str, key_uri: str, key_bytes: bytes, iv_bytes: bytes, device_id: str = ""):
+        with self.key_db_lock:
+            conn = sqlite3.connect(self.key_db_path)
+            try:
+                conn.execute(
+                    "INSERT OR REPLACE INTO fairplay_keys (key_uri, adam_id, key_hex, iv_hex, device_id, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (key_uri, str(adam_id), key_bytes.hex(), iv_bytes.hex(), str(device_id), time.time())
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+    def _get_or_derive_key1(self, device_id: str) -> bytes:
+        did = str(device_id or WRAPPER_DEVICE_ID or "").strip()
+        if not did:
+            raise RuntimeError("缺少 device_id，无法派生 Rinha KEY1")
+        cached = self.key1_cache.get(did)
+        if cached is not None:
+            return cached
+        with self.key1_lock:
+            cached = self.key1_cache.get(did)
+            if cached is not None:
+                return cached
+            from rinha.unwrap import DeviceIdentity, derive_key1
+            if hasattr(DeviceIdentity, "load"):
+                identity = DeviceIdentity.load(device_id=did)
+            else:
+                identity = DeviceIdentity(device_id=did)
+            key1 = derive_key1(identity)
+            self.key1_cache[did] = key1
+            return key1
+
+    def _extract_with_rinha(self, content_key: str, device_id: str):
+        from rinha.extract import extract
+        key1 = self._get_or_derive_key1(device_id)
+        raw_ck = base64.b64decode(content_key) if isinstance(content_key, str) else content_key
+        res = extract(raw_ck, key1=key1)
+        if hasattr(res, "key") and hasattr(res, "iv"):
+            return bytes(res.key), bytes(res.iv)
+        if isinstance(res, dict):
+            return bytes(res["key"]), bytes(res["iv"])
+        return bytes(res[0]), bytes(res[1])
+
+    def get_aes_key(self, adam_id: str, skd_uri: str, force_refresh: bool = False):
+        if not skd_uri:
+            return None
+        if skd_uri == FIXED_KEY_URI or self.is_fake_skd(skd_uri):
+            from rinha.constants import PREFETCH_KEY, PREFETCH_IV
+            return bytes(PREFETCH_KEY), bytes(PREFETCH_IV)
+
+        if not force_refresh:
+            cached = self.aes_key_cache.get(skd_uri)
+            if cached is not None:
+                return cached
+            db_pair = self._load_aes_key_from_db(skd_uri)
+            if db_pair is not None:
+                self.aes_key_cache[skd_uri] = db_pair
+                return db_pair
+
+        with self.key_fetch_lock:
+            if not force_refresh:
+                cached = self.aes_key_cache.get(skd_uri)
+                if cached is not None:
+                    return cached
+                db_pair = self._load_aes_key_from_db(skd_uri)
+                if db_pair is not None:
+                    self.aes_key_cache[skd_uri] = db_pair
+                    return db_pair
+
+            raw_text = self.fetch_key_from_wrapper(adam_id, skd_uri, force_refresh=force_refresh)
+            try:
+                payload = json.loads(raw_text)
+            except Exception:
+                return None
+
+            if not isinstance(payload, dict):
+                return None
+
+            device_id = str(
+                payload.get("device_id")
+                or payload.get("deviceId")
+                or payload.get("deviceID")
+                or payload.get("guid")
+                or WRAPPER_DEVICE_ID
+                or ""
+            ).strip()
+            if not device_id:
+                tok_data = self.api._fetch_tokens_from_wrapper()
+                if isinstance(tok_data, dict):
+                    device_id = str(
+                        tok_data.get("device_id")
+                        or tok_data.get("deviceId")
+                        or tok_data.get("deviceID")
+                        or tok_data.get("guid")
+                        or ""
+                    ).strip()
+            aes_key_b64 = payload.get("aesKey")
+            aes_iv_b64 = payload.get("aesIv")
+            if aes_key_b64 and aes_iv_b64:
+                try:
+                    key_bytes = base64.b64decode(aes_key_b64)
+                    iv_bytes = base64.b64decode(aes_iv_b64)
+                    if len(key_bytes) == 16 and len(iv_bytes) == 16:
+                        pair = (key_bytes, iv_bytes)
+                        self.aes_key_cache[skd_uri] = pair
+                        self._save_aes_key_to_db(adam_id, skd_uri, key_bytes, iv_bytes, device_id)
+                        return pair
+                except Exception as e:
+                    print(f"⚠️ [AES WARN] 解析 aesKey/aesIv 失败 (ID={adam_id}): {e}")
+
+            content_key = payload.get("contentKey")
+            if not content_key:
+                return None
+
+            try:
+                key_bytes, iv_bytes = self._extract_with_rinha(content_key, device_id)
+            except Exception as e:
+                print(f"⚠️ [Rinha WARN] 解包 contentKey 失败 (ID={adam_id}): {e}")
+                return None
+
+            pair = (key_bytes, iv_bytes)
+            self.aes_key_cache[skd_uri] = pair
+            self._save_aes_key_to_db(adam_id, skd_uri, key_bytes, iv_bytes, device_id)
+            return pair
 
     def is_track_atmos(self, song_id: str) -> bool:
         sid = str(song_id or "").strip()
@@ -4768,14 +5105,32 @@ class AppleStreamEngine:
     def is_fake_skd(skd_str: str):
         if not skd_str:
             return True
-        u = skd_str.upper()
-        return "P000000" in u or "/S1/" in u
+        u = skd_str.strip().upper()
+        return u == FIXED_KEY_URI.upper() or "P000000" in u
 
     def check_m3u8_from_wrapper(self, adam_id: str):
         adam_str = str(adam_id).strip()
         adam_bytes = adam_str.encode("utf-8")
         if not adam_bytes:
             return ""
+
+        def _query_m3u8_http():
+            base = WRAPPER_URL or (WRAPPER_HOST.rstrip("/") if str(WRAPPER_HOST).startswith(("http://", "https://")) else f"http://{WRAPPER_HOST}:{WRAPPER_PORT}")
+            try:
+                resp = requests.get(f"{base}/m3u8", params={"adamId": adam_str}, timeout=30.0)
+                if resp.status_code == 200:
+                    payload = resp.json()
+                    if isinstance(payload, dict) and payload.get("code", 0) == 0:
+                        data = payload.get("data", payload)
+                        m3u8 = data.get("m3u8", "") if isinstance(data, dict) else ""
+                        if m3u8 and ".m3u8" in str(m3u8):
+                            return str(m3u8).strip()
+            except Exception as e:
+                print(f"⚠️ [M3U8 WARN] Wrapper HTTP /m3u8 请求异常 (ID={adam_id}): {e}")
+            return ""
+
+        if WRAPPER_URL or str(WRAPPER_HOST).startswith(("http://", "https://")):
+            return _query_m3u8_http()
 
         with M3U_LOCK:
             s = None
@@ -4803,13 +5158,12 @@ class AppleStreamEngine:
                 s = None
 
                 m3u8_text = resp.decode("utf-8", errors="ignore").strip()
-                if not m3u8_text or m3u8_text.lower() == "none":
-                    return ""
-
-                for part in m3u8_text.split():
-                    if part.startswith("http") and ".m3u8" in part:
-                        return part.strip("\"'")
-                return m3u8_text if ".m3u8" in m3u8_text else ""
+                if m3u8_text and m3u8_text.lower() != "none":
+                    for part in m3u8_text.split():
+                        if part.startswith("http") and ".m3u8" in part:
+                            return part.strip("\"'")
+                    if ".m3u8" in m3u8_text:
+                        return m3u8_text
             except Exception as e:
                 if s:
                     try:
@@ -4817,14 +5171,30 @@ class AppleStreamEngine:
                     except Exception:
                         pass
                 print(f"⚠️ [M3U8 WARN] Wrapper M3U 请求异常 (ID={adam_id}): {e}")
-                return ""
+        return _query_m3u8_http()
 
-    def fetch_key_from_wrapper(self, adam_id: str, skd_uri: str):
+    def fetch_key_from_wrapper(self, adam_id: str, skd_uri: str, force_refresh: bool = False):
         cache_key = f"{adam_id}_{skd_uri}"
-        if cache_key in self.template_cache:
+        if not force_refresh and cache_key in self.template_cache:
             return self.template_cache[cache_key]
 
+        def _query_http(q_str: str):
+            base = WRAPPER_URL or (WRAPPER_HOST.rstrip("/") if str(WRAPPER_HOST).startswith(("http://", "https://")) else f"http://{WRAPPER_HOST}:{WRAPPER_PORT}")
+            try:
+                resp = requests.get(f"{base}/key?{q_str}", timeout=60.0)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    if isinstance(data, dict) and data.get("code", 0) != 0:
+                        return int(data.get("code", 500)), str(data.get("msg", "error"))
+                    out_data = data.get("data", data) if isinstance(data, dict) else data
+                    return 200, json.dumps(out_data) if isinstance(out_data, dict) else str(out_data)
+                return resp.status_code, resp.text
+            except Exception as e:
+                return 502, str(e)
+
         def _query(q_str: str):
+            if WRAPPER_URL or str(WRAPPER_HOST).startswith(("http://", "https://")):
+                return _query_http(q_str)
             s = None
             try:
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -4844,18 +5214,22 @@ class AppleStreamEngine:
                     status_code = int(status_line.split(" ")[1])
                     if status_code == 200:
                         data = json.loads(body.decode("utf-8", errors="ignore"))
+                        if isinstance(data, dict) and data.get("code", 0) != 0:
+                            return int(data.get("code", 500)), str(data.get("msg", "error"))
                         out_data = data.get("data", data) if isinstance(data, dict) else data
                         return 200, json.dumps(out_data) if isinstance(out_data, dict) else str(out_data)
+                    if status_code == 400 and not body.strip():
+                        return _query_http(q_str)
                     return status_code, body.decode("utf-8", errors="ignore")
             except Exception as e:
-                return 502, str(e)
+                return _query_http(q_str)
             finally:
                 if s:
                     try:
                         s.close()
                     except Exception:
                         pass
-            return 502, "Unknown Error"
+            return _query_http(q_str)
 
         clean_query = f"adamId={urllib.parse.quote(str(adam_id))}&uri={urllib.parse.quote(skd_uri, safe='')}"
         code, res_text = _query(clean_query)
@@ -5127,6 +5501,11 @@ class AppleStreamEngine:
         if not init_seg or not segments:
             raise RuntimeError("M3U8 子流未包含有效分片")
 
+        if not m_adam and init_seg.get("url"):
+            m_init_adam = re.search(r"/(?:aod|vod)/\d+/\d+/(\d+)/", init_seg["url"])
+            if m_init_adam:
+                adam_id = m_init_adam.group(1)
+
         total_size = (segments[-1]["end"] + 1) if segments[-1]["end"] is not None else 0
         return {
             "url": init_seg["url"],
@@ -5225,7 +5604,7 @@ class AppleStreamEngine:
         if cache_key in self.init_cache:
             return self.init_cache[cache_key]
         raw_init = await self._fetch_range_bytes(client, track_info["url"], track_info["init"]["start"], track_info["init"]["end"])
-        patched = await asyncio.to_thread(self.wasm.patch_init, raw_init)
+        patched = await asyncio.to_thread(_patch_init_mp4, raw_init)
         self.init_cache[cache_key] = patched
         return patched
 
@@ -5236,13 +5615,15 @@ class AppleStreamEngine:
         if not seg_key:
             return raw_seg
 
-        key_id = "fixed" if seg_key == "fixed" else track_info["keyUri"]
-        template_json = None
-        if seg_key == "track":
-            template_json = await asyncio.to_thread(self.fetch_key_from_wrapper, track_info["adamId"], track_info["keyUri"])
+        target_uri = FIXED_KEY_URI if seg_key == "fixed" else track_info["keyUri"]
+        aes_pair = await asyncio.to_thread(self.get_aes_key, track_info["adamId"], target_uri)
+        if aes_pair is None and seg_key == "track":
+            aes_pair = await asyncio.to_thread(self.get_aes_key, track_info["adamId"], target_uri, True)
+        if aes_pair is None:
+            raise RuntimeError(f"无法获取曲目 {track_info['adamId']} 的 AES 解密密钥 (uri={target_uri})")
 
-        repair_init = patched_init if track_info.get("codecs") == "alac" else None
-        return await asyncio.to_thread(self.wasm.decrypt_fragment, raw_seg, key_id, template_json, repair_init)
+        key_bytes, iv_bytes = aes_pair
+        return await asyncio.to_thread(_decrypt_fmp4_cbcs, raw_seg, key_bytes, iv_bytes)
 
     async def get_stream_metadata(self, song_id: str, prefer_quality: str = "lossless", force_refresh: bool = False, is_video: bool = False):
         cache_key = f"{'mv_' if is_video else ''}{song_id}_{prefer_quality}"
@@ -5254,14 +5635,37 @@ class AppleStreamEngine:
             raise RuntimeError("多文件分片流不支持字节区间元数据，回退至服务端直出")
         need_track_key = any(seg.get("key") == "track" for seg in track_info.get("segments", []))
         template_json = None
+        aes_key_hex = ""
+        aes_iv_hex = ""
         if need_track_key and track_info.get("keyUri"):
             if force_refresh:
                 self.template_cache.pop(f"{track_info['adamId']}_{track_info['keyUri']}", None)
-            template_json = await asyncio.to_thread(
-                self.fetch_key_from_wrapper,
+                self.aes_key_cache.pop(track_info["keyUri"], None)
+            aes_pair = await asyncio.to_thread(
+                self.get_aes_key,
                 track_info["adamId"],
-                track_info["keyUri"]
+                track_info["keyUri"],
+                force_refresh
             )
+            if aes_pair is not None:
+                aes_key_hex = aes_pair[0].hex()
+                aes_iv_hex = aes_pair[1].hex()
+                template_json = self.template_cache.get(f"{track_info['adamId']}_{track_info['keyUri']}")
+                if not template_json:
+                    template_json = json.dumps({
+                        "adamId": track_info["adamId"],
+                        "keyUri": track_info["keyUri"],
+                        "key": aes_key_hex,
+                        "iv": aes_iv_hex,
+                        "format": "aes128cbc"
+                    })
+            else:
+                template_json = await asyncio.to_thread(
+                    self.fetch_key_from_wrapper,
+                    track_info["adamId"],
+                    track_info["keyUri"],
+                    force_refresh
+                )
 
         return {
             "songId": str(song_id),
@@ -5274,6 +5678,8 @@ class AppleStreamEngine:
             "size": track_info.get("size", 0),
             "keyUri": track_info.get("keyUri") or "",
             "template": template_json,
+            "aesKey": aes_key_hex,
+            "aesIv": aes_iv_hex,
             "init": {
                 "url": track_info["init"]["url"],
                 "start": track_info["init"]["start"],
