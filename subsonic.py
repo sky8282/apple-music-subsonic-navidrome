@@ -9,6 +9,7 @@ import asyncio
 import uvicorn
 import hashlib
 import requests
+import shutil
 import subprocess
 import contextvars
 import urllib.parse
@@ -19,22 +20,50 @@ from database import db
 from pydantic import BaseModel
 from cachetools import LRUCache
 from fastapi.responses import FileResponse
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any, List, Tuple
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi import FastAPI, Request, Response, Query, BackgroundTasks
 from fastapi.responses import JSONResponse, Response, RedirectResponse, StreamingResponse
 
-app = FastAPI(title="Apple Music Navidrome & Subsonic Bridge")
-app.add_middleware(GZipMiddleware, minimum_size=1024)
+def is_video_id(id_str: str) -> bool:
+    return str(id_str or "").startswith(("vido_", "video_", "mv_", "nmv_"))
 
-try:
-    with open("config.yaml", "r", encoding="utf-8") as f:
-        _sf_cfg = yaml.safe_load(f) or {}
-        STOREFRONT = str(_sf_cfg.get("stream", {}).get("storefront") or _sf_cfg.get("storefront") or "cn").strip().lower()
-except:
-    STOREFRONT = "cn"
+def is_amcfy_client(request: Request) -> bool:
+    if not request:
+        return False
+    client_c = str(request.query_params.get("c", "")).lower()
+    ua = str(request.headers.get("user-agent", "")).lower()
+    return "amcfy" in client_c or "arrow" in client_c or "amcfy" in ua or "arrow" in ua
+
+class SelectiveGZipMiddleware(GZipMiddleware):
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http":
+            path = scope.get("path", "")
+            if (
+                path.startswith("/rest/stream")
+                or path.startswith("/rest/download")
+                or path.startswith("/rest/hls")
+                or path.startswith("/rest/getCoverArt")
+                or path.endswith("/file")
+            ):
+                await self.app(scope, receive, send)
+                return
+        await super().__call__(scope, receive, send)
+
+app = FastAPI(title="Apple Music Navidrome & Subsonic Bridge")
+app.add_middleware(SelectiveGZipMiddleware, minimum_size=1024)
+
+from apple_music_api import apple_api, stream_engine, ensure_config_file
+
+def load_app_config():
+    return ensure_config_file()
+
+APP_CONF = load_app_config()
+STOREFRONT = str((APP_CONF.get("stream") or {}).get("storefront") or APP_CONF.get("storefront") or "cn").strip().lower()
+SCROBBLE_CONF = APP_CONF.get("scrobble") or {}
+STREAM_QUALITY = str((APP_CONF.get("stream") or {}).get("quality") or "atmos").strip().lower()
 
 http_client = httpx.AsyncClient(
     timeout=30.0, 
@@ -73,11 +102,11 @@ def get_local_albums():
             _LOCAL_ALBUMS = []
     return _LOCAL_ALBUMS
 
-from apple_music_api import apple_api, stream_engine
-from fastapi import Request
+import mv_stream
 
 VIRTUAL_ARTISTS = [
-    {"id": "virtual_artist_atmos", "name": "Atmos", "type": "atmos"}
+    {"id": "virtual_artist_atmos", "name": "Atmos", "type": "atmos"},
+    {"id": "virtual_artist_mv", "name": "MV视频", "type": "mv"}
 ]
 
 def get_virtual_artist_meta(artist_id: str):
@@ -102,15 +131,20 @@ def get_virtual_artist_cover_cached(artist_id: str) -> str:
     vid = meta["id"]
     if vid in NAVIDROME_COVER_MAP:
         return NAVIDROME_COVER_MAP[vid]
-    if meta["type"] == "atmos" and isinstance(apple_api._file_cache_mem, dict):
-        cached = apple_api._file_cache_mem.get(f"atmos_albums_v1_{apple_api.storefront}", {}).get("data") or []
-        for al in cached:
-            raw_url = al.get("attributes", {}).get("artwork", {}).get("url", "")
-            pic_url = apple_api.format_artwork(raw_url)
-            if pic_url:
-                NAVIDROME_COVER_MAP[vid] = pic_url
-                NAVIDROME_COVER_MAP[f"ar-{vid}"] = pic_url
-                return pic_url
+    if isinstance(apple_api._file_cache_mem, dict):
+        cache_name = (
+            f"atmos_albums_v1_{apple_api.storefront}" if meta["type"] == "atmos"
+            else (apple_api.mv_rooms_cache_key if meta["type"] == "mv" else "")
+        )
+        if cache_name:
+            cached = apple_api._file_cache_mem.get(cache_name, {}).get("data") or []
+            for item in cached:
+                raw_url = item.get("attributes", {}).get("artwork", {}).get("url", "")
+                pic_url = apple_api.format_artwork(raw_url)
+                if pic_url:
+                    NAVIDROME_COVER_MAP[vid] = pic_url
+                    NAVIDROME_COVER_MAP[f"ar-{vid}"] = pic_url
+                    return pic_url
     return ""
 
 async def get_virtual_artist_cover(artist_id: str) -> str:
@@ -121,15 +155,18 @@ async def get_virtual_artist_cover(artist_id: str) -> str:
     cached_pic = get_virtual_artist_cover_cached(vid)
     if cached_pic:
         return cached_pic
+    items = []
     if meta["type"] == "atmos":
-        atmos_albums = await apple_api.get_atmos_albums()
-        for al in atmos_albums:
-            raw_url = al.get("attributes", {}).get("artwork", {}).get("url", "")
-            pic_url = apple_api.format_artwork(raw_url)
-            if pic_url:
-                NAVIDROME_COVER_MAP[vid] = pic_url
-                NAVIDROME_COVER_MAP[f"ar-{vid}"] = pic_url
-                return pic_url
+        items = await apple_api.get_atmos_albums()
+    elif meta["type"] == "mv":
+        items = await apple_api.get_mv_room_items()
+    for item in items:
+        raw_url = item.get("attributes", {}).get("artwork", {}).get("url", "")
+        pic_url = apple_api.format_artwork(raw_url)
+        if pic_url:
+            NAVIDROME_COVER_MAP[vid] = pic_url
+            NAVIDROME_COVER_MAP[f"ar-{vid}"] = pic_url
+            return pic_url
     return ""
 
 def build_nav_virtual_artists(query: str = None) -> list:
@@ -189,6 +226,14 @@ def map_apple_song(apple_song: dict, force_artist_name: str = None, force_artist
     formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else f"artist_name_{urllib.parse.quote(artist_name)}"
 
     duration_sec = int(attr.get("durationInMillis", 0)) // 1000
+    album_traits = []
+    if rels.get("albums", {}).get("data"):
+        album_traits = rels["albums"]["data"][0].get("attributes", {}).get("audioTraits", [])
+    song_is_atmos = any(
+        "atmos" in str(t).lower() or "spatial" in str(t).lower()
+        for t in (list(attr.get("audioTraits") or []) + list(album_traits or []))
+    )
+    audio_metrics = stream_engine.estimate_audio_metrics(song_id, attr, force_atmos=song_is_atmos)
     
     album_id = "1"
     if rels.get("albums", {}).get("data"):
@@ -218,9 +263,14 @@ def map_apple_song(apple_song: dict, force_artist_name: str = None, force_artist
         "artist": artist_name, "artistId": formatted_artist_id,
         "albumArtist": artist_name, "albumArtistId": formatted_artist_id, 
         "track": int(attr.get("trackNumber", 1)), "discNumber": int(attr.get("discNumber", 1)), 
-        "coverArt": song_id, "duration": duration_sec, "bitRate": 1411, "suffix": "m4a", 
+        "coverArt": song_id, "duration": duration_sec,
+        "bitRate": audio_metrics["bitRate"],
+        "samplingRate": audio_metrics["sampleRate"],
+        "bitDepth": audio_metrics["bitDepth"],
+        "channelCount": audio_metrics["channels"],
+        "suffix": "m4a", 
         "contentType": "audio/mp4", "type": "music", 
-        "size": int(duration_sec * 32000), 
+        "size": audio_metrics["size"], 
         "releaseDate": attr.get("releaseDate", "2024-01-01")[:10],
         "genre": genre_names[0]
     }
@@ -320,6 +370,7 @@ def map_apple_video(apple_video: dict, album_id: str = "video_album_0", force_ar
     formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else f"artist_name_{urllib.parse.quote(artist_name)}"
 
     dur_sec = int(attr.get("durationInMillis", 0)) // 1000
+    video_metrics = stream_engine.estimate_video_metrics(mv_id, attr)
     release_date = str(attr.get("releaseDate") or "2024-01-01")[:10]
     year_val = 2024
     try: year_val = int(release_date[:4])
@@ -345,8 +396,10 @@ def map_apple_video(apple_video: dict, album_id: str = "video_album_0", force_ar
         "created": f"{release_date}T00:00:00Z",
         "path": video_url,
         "contentType": "video/mp4", "mimeType": "video/mp4", "suffix": "mp4",
-        "type": "video", "mediaType": "Video", "bitRate": 2000,
-        "size": int(dur_sec * 250000) if dur_sec > 0 else 50000000,
+        "type": "video", "mediaType": "Video", "bitRate": video_metrics["bitRate"],
+        "size": video_metrics["size"],
+        "originalWidth": video_metrics["width"],
+        "originalHeight": video_metrics["height"],
         "genre": genre_names[0]
     }
 
@@ -418,49 +471,6 @@ def get_current_user(request: Request) -> str:
         
     return ""
 
-ARTIST_ALBUM_CACHE = {} 
-
-async def fetch_albums_incrementally(artist_id: str, cache_key: str, target_count: int):
-    cache = ARTIST_ALBUM_CACHE.setdefault(cache_key, {"albums": [], "offset": 0, "status": "idle"})
-    
-    if cache["status"] == "done": return cache["albums"], True
-    if len(cache["albums"]) >= target_count: return cache["albums"], False
-        
-    if cache["status"] == "fetching":
-        for _ in range(15): 
-            await asyncio.sleep(0.5)
-            if cache["status"] != "fetching": break
-        return cache["albums"], cache["status"] == "done"
-
-    cache["status"] = "fetching"
-    limit = 100
-    pages_fetched_this_round = 0
-    max_pages = 30 
-    
-    try:
-        while len(cache["albums"]) < target_count and pages_fetched_this_round < max_pages:
-            albums_data = await apple_api.get_artist_albums(artist_id, limit=limit, offset=cache["offset"])
-            if not albums_data:
-                cache["status"] = "done"
-                break
-                
-            cache["albums"].extend(albums_data)
-            cache["offset"] += limit
-            pages_fetched_this_round += 1
-            
-            if len(albums_data) < limit: 
-                cache["status"] = "done"
-                break 
-            await asyncio.sleep(0.2) 
-            
-    except Exception as e:
-        print(f"❌ 增量拉取遇到波动: {e}")
-    finally:
-        if cache["status"] != "done": cache["status"] = "idle" 
-            
-    return cache["albums"], cache["status"] == "done"
-
-
 async def proxy_image(url: str, fallback_url: str, request: Request):
     is_fallback = not (url and url.startswith("http")) or url == fallback_url
     target_url = url if (url and url.startswith("http")) else fallback_url
@@ -474,6 +484,28 @@ async def proxy_image(url: str, fallback_url: str, request: Request):
             "Expires": "Thu, 31 Dec 2037 23:55:55 GMT"
         }
     )
+
+    if ".m3u8" in target_url.lower():
+        tmp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp")
+        os.makedirs(tmp_dir, exist_ok=True)
+        out_jpg = os.path.join(tmp_dir, f"cover_m3u8_{hashlib.md5(target_url.encode('utf-8')).hexdigest()[:16]}.jpg")
+        if not (os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0):
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if ffmpeg_bin:
+                cmd = [
+                    ffmpeg_bin, "-y", "-loglevel", "error",
+                    "-i", target_url,
+                    "-frames:v", "1", "-q:v", "2",
+                    out_jpg
+                ]
+                try:
+                    await asyncio.to_thread(subprocess.run, cmd, capture_output=True, timeout=15)
+                except Exception:
+                    pass
+        if os.path.exists(out_jpg) and os.path.getsize(out_jpg) > 0:
+            return FileResponse(out_jpg, media_type="image/jpeg", headers=cache_headers)
+        target_url = fallback_url.replace("http://", "https://")
+        cache_headers = {"Cache-Control": "no-store, no-cache, must-revalidate"}
     
     client_name = request.query_params.get("c", "").lower()
     if "amcfy" in client_name or "arrow" in client_name:
@@ -488,33 +520,151 @@ async def proxy_image(url: str, fallback_url: str, request: Request):
 
     return RedirectResponse(url=target_url, status_code=302, headers=cache_headers)       
         
-def verify_user(username: str, password: str = None, token: str = None, salt: str = None) -> bool:
-    if not username: return False
+_USER_FILE_CACHE = {"mtime": -1.0, "users": {}}
+
+def _load_users_map() -> Dict[str, str]:
     user_file = "user.txt"
     if not os.path.exists(user_file):
-        print("未找到 user.txt，拒绝登录")
-        return False
+        return {}
+    try:
+        mtime = os.path.getmtime(user_file)
+        if mtime != _USER_FILE_CACHE["mtime"]:
+            users = {}
+            with open(user_file, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or ":" not in line:
+                        continue
+                    u, p = line.split(":", 1)
+                    users[u] = p
+            _USER_FILE_CACHE["mtime"] = mtime
+            _USER_FILE_CACHE["users"] = users
+        return _USER_FILE_CACHE["users"]
+    except Exception:
+        return {}
 
-    check_user_only = (not password and not token and not salt)
-    with open(user_file, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or ":" not in line: continue
-            u, p = line.split(":", 1)
-            if u == username:
-                if check_user_only: return True
-                if password:
-                    if p == password: return True
-                    if password.startswith("enc:"):
-                        try:
-                            if p == bytes.fromhex(password[4:]).decode('utf-8'): return True
-                        except: pass
-                if token and salt:
-                    expected_token = hashlib.md5((p + salt).encode('utf-8')).hexdigest()
-                    if expected_token == token: return True
+def verify_user(username: str, password: str = None, token: str = None, salt: str = None) -> bool:
+    if not username:
+        return False
+    users = _load_users_map()
+    if not users:
+        return False
+    p = users.get(username)
+    if p is None:
+        return False
+    if not password and not token and not salt:
+        return True
+    if password:
+        if p == password:
+            return True
+        if password.startswith("enc:"):
+            try:
+                if p == bytes.fromhex(password[4:]).decode("utf-8"):
+                    return True
+            except Exception:
+                pass
+    if token and salt:
+        expected_token = hashlib.md5((p + salt).encode("utf-8")).hexdigest()
+        if expected_token == token:
+            return True
     return False
 
+def _parse_range_header(range_header: Optional[str], total_size: int) -> Tuple[int, int, bool, bool]:
+    start_byte = 0
+    end_byte = total_size - 1
+    is_partial = False
+    if range_header and total_size > 0:
+        r_str = range_header.strip()
+        m_std = re.match(r"bytes=(\d+)-(\d*)", r_str)
+        m_suf = re.match(r"bytes=-(\d+)", r_str)
+        if m_std:
+            start_byte = int(m_std.group(1))
+            if m_std.group(2):
+                end_byte = min(int(m_std.group(2)), total_size - 1)
+            is_partial = True
+        elif m_suf:
+            suffix_len = int(m_suf.group(1))
+            start_byte = max(total_size - suffix_len, 0)
+            end_byte = total_size - 1
+            is_partial = True
+        if is_partial and (start_byte >= total_size or start_byte > end_byte):
+            return start_byte, end_byte, True, False
+    return start_byte, end_byte, is_partial, True
+
 request_var = contextvars.ContextVar("request", default=None)
+
+def format_subsonic_video_item(apple_video: dict, album_id: str = "videos", track_num: int = 1, current_user: str = "") -> dict:
+    attr = apple_video.get("attributes", {})
+    rels = apple_video.get("relationships", {})
+    mv_id = str(apple_video.get("id", ""))
+    vido_id = f"vido_{mv_id}"
+
+    raw_art_url = attr.get("artwork", {}).get("url", "")
+    pic_url = apple_api.format_artwork(raw_art_url)
+    if pic_url:
+        NAVIDROME_COVER_MAP[vido_id] = pic_url
+        NAVIDROME_COVER_MAP[f"video_{mv_id}"] = pic_url
+        NAVIDROME_COVER_MAP[mv_id] = pic_url
+
+    artist_name = attr.get("artistName") or "Unknown Artist"
+    artist_id = "0"
+    artists_data = rels.get("artists", {}).get("data", [])
+    if artists_data:
+        artist_id = str(artists_data[0].get("id", "0"))
+    formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else f"artist_name_{urllib.parse.quote(artist_name)}"
+
+    dur_sec = int(attr.get("durationInMillis", 0)) // 1000
+    video_metrics = stream_engine.estimate_video_metrics(mv_id, attr)
+    release_date = str(attr.get("releaseDate") or "2024-01-01")[:10]
+    year_val = 2024
+    try:
+        year_val = int(release_date[:4])
+    except Exception:
+        pass
+
+    title = attr.get("name") or f"官方影像_{mv_id}"
+    genre_names = attr.get("genreNames") or ["Video"]
+
+    item = {
+        "id": vido_id,
+        "parent": album_id,
+        "isDir": False,
+        "title": title,
+        "name": title,
+        "album": "★ Videos ★",
+        "albumId": album_id,
+        "artist": artist_name,
+        "artistId": formatted_artist_id,
+        "track": track_num,
+        "year": year_val,
+        "genre": genre_names[0],
+        "coverArt": vido_id,
+        "size": video_metrics["size"],
+        "contentType": "video/mp4",
+        "suffix": "mp4",
+        "duration": dur_sec,
+        "bitRate": video_metrics["bitRate"],
+        "path": f"videos/{artist_name}/{title}.mp4",
+        "isVideo": True,
+        "originalWidth": video_metrics["width"],
+        "originalHeight": video_metrics["height"],
+        "created": f"{release_date}T00:00:00Z",
+        "type": "video"
+    }
+
+    if attr.get("contentRating") == "explicit":
+        item["explicitStatus"] = "e"
+
+    if current_user:
+        user_stars = GLOBAL_STARRED_CACHE.get(current_user, {})
+        if vido_id in user_stars or mv_id in user_stars or f"video_{mv_id}" in user_stars:
+            item["starred"] = "2026-01-01T00:00:00.000Z"
+        user_ratings = GLOBAL_RATING_CACHE.get(current_user, {})
+        rating = user_ratings.get(vido_id) or user_ratings.get(mv_id) or user_ratings.get(f"video_{mv_id}")
+        if rating is not None:
+            item["userRating"] = rating
+
+    return item
 
 @app.middleware("http")
 async def global_auth_middleware(request: Request, call_next):
@@ -646,37 +796,28 @@ async def subsonic_login(request: Request):
         "token": jwt_token
     }
 
-@app.get("/rest/getUser")
-@app.post("/rest/getUser")
-@app.get("/rest/getUser.view")
-@app.post("/rest/getUser.view")
+@app.api_route("/rest/getUser", methods=["GET", "POST"])
+@app.api_route("/rest/getUser.view", methods=["GET", "POST"])
 async def sub_get_user(request: Request):
     u = request.query_params.get("username") or request.query_params.get("u") or get_current_user(request) or "admin"
-    return {
-        "subsonic-response": {
-            "status": "ok",
-            "version": "1.16.1",
-            "type": "Navidrome",
-            "serverVersion": "0.49.3",
-            "openSubsonic": True,
-            "user": {
-                "username": u,
-                "email": f"{u}@bridge.local",
-                "scrobblingEnabled": True,
-                "adminRole": True,
-                "settingsRole": True,
-                "downloadRole": True,
-                "uploadRole": True,
-                "playlistRole": True,
-                "coverArtRole": True,
-                "commentRole": True,
-                "podcastRole": True,
-                "streamRole": True,
-                "jukeboxRole": True,
-                "shareRole": True
-            }
+    return build_subsonic_response({
+        "user": {
+            "username": u,
+            "email": f"{u}@bridge.local",
+            "scrobblingEnabled": True,
+            "adminRole": True,
+            "settingsRole": True,
+            "downloadRole": True,
+            "uploadRole": True,
+            "playlistRole": True,
+            "coverArtRole": True,
+            "commentRole": True,
+            "podcastRole": True,
+            "streamRole": True,
+            "jukeboxRole": True,
+            "shareRole": True
         }
-    }
+    })
 
 @app.api_route("/rest/ping", methods=["GET", "POST"])
 @app.api_route("/rest/ping.view", methods=["GET", "POST"])
@@ -847,9 +988,9 @@ async def star_item(request: Request):
         if not v: continue
         v_str = str(v)
         item_type = "song"
-        if v_str.startswith("vido_") or v_str.startswith("mv_") or v_str.startswith("nmv_"):
+        if is_video_id(v_str):
             item_type = "song"
-        elif "album" in v_str or v_str.startswith("al-"):
+        elif "album" in v_str or v_str.startswith(("al-", "apple_pl_", "virtual_mv_room_")):
             item_type = "album"
         elif "artist" in v_str:
             item_type = "artist"
@@ -915,17 +1056,6 @@ async def set_rating_item(request: Request):
         db.set_rating(str(item_id), rating_val, u)
     return build_subsonic_response()
 
-def load_app_config():
-    try:
-        with open("config.yaml", "r", encoding="utf-8") as f:
-            return yaml.safe_load(f) or {}
-    except:
-        return {}
-
-APP_CONF = load_app_config()
-SCROBBLE_CONF = APP_CONF.get("scrobble", {})
-STREAM_QUALITY = APP_CONF.get("stream", {}).get("quality", "lossless")
-
 SCROBBLE_DEDUPE_CACHE = {}
 USER_LAST_PLAYED_CACHE = {}
 
@@ -982,17 +1112,12 @@ async def submit_listenbrainz(artist: str, title: str, album: str, timestamp: in
     }
 
     try:
-        async with httpx.AsyncClient() as client:
-            res = await client.post("https://api.listenbrainz.org/1/submit-listens", json=payload, headers=headers, timeout=8.0)
-            if res.status_code in (200, 201):
-                print(f"✅ [SCROBBLE DEBUG] ListenBrainz 同步成功: {clean_artist} - {clean_track} ({listen_type})")
-                if not is_now_playing:
-                    SCROBBLE_DEDUPE_CACHE[cache_key] = int(time.time())
-            else:
-                #print(f"❌ [SCROBBLE DEBUG] ListenBrainz 记录失败，HTTP 状态码: {res.status_code}, 响应内容: {res.text}")
-                pass
-    except Exception as e:
-        #print(f"❌ [SCROBBLE DEBUG] ListenBrainz 请求发生异常: {e}")
+        res = await http_client.post("https://api.listenbrainz.org/1/submit-listens", json=payload, headers=headers, timeout=8.0)
+        if res.status_code in (200, 201):
+            print(f"✅ [SCROBBLE DEBUG] ListenBrainz 同步成功: {clean_artist} - {clean_track} ({listen_type})")
+            if not is_now_playing:
+                SCROBBLE_DEDUPE_CACHE[cache_key] = int(time.time())
+    except Exception:
         pass
 
 async def submit_lastfm(artist: str, title: str, album: str, timestamp: int, is_now_playing: bool = False):
@@ -1005,7 +1130,6 @@ async def submit_lastfm(artist: str, title: str, album: str, timestamp: int, is_
         current_server_time = int(time.time())
         last_success = SCROBBLE_DEDUPE_CACHE.get(cache_key)
         if last_success and (current_server_time - last_success < 120):
-            #print(f"🛑 [SCROBBLE DEBUG] Last.fm 防抖拦截: 120秒内已成功上报过 [{clean_track}]，丢弃重复刷屏。")
             return
 
     action_name = "正在播放(Now Playing)" if is_now_playing else "正式打卡(Scrobble)"
@@ -1022,13 +1146,13 @@ async def submit_lastfm(artist: str, title: str, album: str, timestamp: int, is_
         auth_params["api_sig"] = sign_lastfm_request(auth_params, api_secret)
         auth_params["format"] = "json"
         try:
-            async with httpx.AsyncClient() as client:
-                res = await client.post("https://ws.audioscrobbler.com/2.0/", data=auth_params)
-                sk = res.json().get("session", {}).get("key")
-                if sk:
-                    SCROBBLE_CONF["lastfm"]["session_key"] = sk
-                    print(f"⭐ [Last.fm] Session Key 获取成功，请填入 config.yaml: {sk}")
-        except: return
+            res = await http_client.post("https://ws.audioscrobbler.com/2.0/", data=auth_params, timeout=8.0)
+            sk = res.json().get("session", {}).get("key")
+            if sk:
+                SCROBBLE_CONF["lastfm"]["session_key"] = sk
+                print(f"⭐ [Last.fm] Session Key 获取成功，请填入 config.yaml: {sk}")
+        except Exception:
+            return
     if not sk: return
 
     method = "track.updateNowPlaying" if is_now_playing else "track.scrobble"
@@ -1047,17 +1171,12 @@ async def submit_lastfm(artist: str, title: str, album: str, timestamp: int, is_
     params["format"] = "json"
 
     try:
-        async with httpx.AsyncClient() as client:
-            res = await client.post("https://ws.audioscrobbler.com/2.0/", data=params, timeout=8.0)
-            if res.status_code == 200: 
-                print(f"✅ [SCROBBLE DEBUG] Last.fm 同步成功: {clean_artist} - {clean_track} ({method})")
-                if not is_now_playing:
-                    SCROBBLE_DEDUPE_CACHE[cache_key] = int(time.time())
-            else:
-                #print(f"❌ [SCROBBLE DEBUG] Last.fm 记录失败，HTTP 状态码: {res.status_code}, 响应内容: {res.text}")
-                pass
-    except Exception as e:
-        #print(f"❌ [SCROBBLE DEBUG] Last.fm 请求发生异常: {e}")
+        res = await http_client.post("https://ws.audioscrobbler.com/2.0/", data=params, timeout=8.0)
+        if res.status_code == 200:
+            print(f"✅ [SCROBBLE DEBUG] Last.fm 同步成功: {clean_artist} - {clean_track} ({method})")
+            if not is_now_playing:
+                SCROBBLE_DEDUPE_CACHE[cache_key] = int(time.time())
+    except Exception:
         pass
 
 
@@ -1113,7 +1232,7 @@ async def scrobble(request: Request, background_tasks: BackgroundTasks):
     async def process_scrobble():
         for i, current_id in enumerate(ids):
             try:
-                if str(current_id).startswith("vido_") or str(current_id).startswith("mv_"):
+                if is_video_id(current_id):
                     continue
                     
                 real_id = re.sub(r'\D', '', str(current_id))
@@ -1191,7 +1310,7 @@ async def get_cover_art(request: Request):
     fallback_image = "https://music.apple.com/assets/favicon/favicon-180.png"
     if not id_str or id_str == "0": return await proxy_image(fallback_image, fallback_image, request)
 
-    if "-" in id_str and len(id_str) >= 32 and not id_str.startswith("al-"):
+    if "-" in id_str and len(id_str) >= 32 and not id_str.startswith(("al-", "apple_pl_", "virtual_mv_")):
         tracks = db.get_playlist_tracks(id_str)
         found_cover = False
         if tracks:
@@ -1244,6 +1363,32 @@ async def get_cover_art(request: Request):
             except: pass
         return await proxy_image(fallback_image, fallback_image, request)
 
+    if real_entity_id.startswith("apple_pl_"):
+        pl_id = real_entity_id[len("apple_pl_"):]
+        try:
+            pl_data = await apple_api.get_apple_playlist_detail(pl_id)
+            pic_url = apple_api.format_artwork((pl_data.get("attributes") or {}).get("artwork", {}).get("url", ""))
+            if pic_url:
+                NAVIDROME_COVER_MAP[id_str] = pic_url
+                NAVIDROME_COVER_MAP[real_entity_id] = pic_url
+                return await proxy_image(pic_url, fallback_image, request)
+        except Exception:
+            pass
+        return await proxy_image(fallback_image, fallback_image, request)
+
+    if real_entity_id.startswith("virtual_mv_room_"):
+        room_id = real_entity_id[len("virtual_mv_room_"):]
+        try:
+            room_item = await apple_api.get_mv_room_videos(room_id)
+            pic_url = apple_api.format_artwork((room_item.get("attributes") or {}).get("artwork", {}).get("url", ""))
+            if pic_url:
+                NAVIDROME_COVER_MAP[id_str] = pic_url
+                NAVIDROME_COVER_MAP[real_entity_id] = pic_url
+                return await proxy_image(pic_url, fallback_image, request)
+        except Exception:
+            pass
+        return await proxy_image(fallback_image, fallback_image, request)
+
     if real_entity_id.startswith("virtual_mv_genre_"):
         curator_id = real_entity_id[len("virtual_mv_genre_"):]
         try:
@@ -1273,7 +1418,7 @@ async def get_cover_art(request: Request):
         except: pass
         return await proxy_image(fallback_image, fallback_image, request)
 
-    if real_entity_id.startswith("vido_") or real_entity_id.startswith("mv_") or real_entity_id.startswith("nmv_"):
+    if is_video_id(real_entity_id):
         real_mv_id = re.sub(r'\D', '', real_entity_id)
         if real_mv_id:
             try:
@@ -1323,12 +1468,16 @@ async def get_song(request: Request):
     id_str = request.query_params.get("id")
     if not id_str: return build_subsonic_response(error={"code": 10, "message": "Required parameter is missing."})
     
-    if isinstance(id_str, str) and (id_str.startswith("vido_") or id_str.startswith("nmv_") or id_str.startswith("mv_")):
+    if is_video_id(id_str):
         real_mv_id = re.sub(r'\D', '', id_str)
         if real_mv_id:
             try:
-                mv_data = await apple_api.get_music_video_detail(real_mv_id)
-                if mv_data and mv_data.get("attributes"):
+                mv_data, _ = await asyncio.gather(
+                    apple_api.get_music_video_detail(real_mv_id),
+                    stream_engine.ensure_video_metrics(real_mv_id),
+                    return_exceptions=True
+                )
+                if isinstance(mv_data, dict) and mv_data.get("attributes"):
                     rels = mv_data.get("relationships", {})
                     mv_artist_id = ""
                     if rels.get("artists", {}).get("data"):
@@ -1336,6 +1485,7 @@ async def get_song(request: Request):
                     album_id = f"virtual_mv_album_{mv_artist_id}" if mv_artist_id else "video_album_0"
                     return build_subsonic_response({"song": map_apple_video(mv_data, album_id=album_id)})
             except: pass
+        fallback_metrics = stream_engine.estimate_video_metrics(real_mv_id, {"durationInMillis": 300000})
         display_artist, title_str = "Unknown Artist", f"官方影像_{real_mv_id}"
         return build_subsonic_response({"song": {
             "id": f"vido_{real_mv_id}",         
@@ -1351,130 +1501,529 @@ async def get_song(request: Request):
             "duration": 300, "year": 2026, "created": "2026-01-01T00:00:00Z",
             "path": f"https://music.apple.com/{apple_api.storefront}/music-video/{real_mv_id}",
             "contentType": "video/mp4", "mimeType": "video/mp4", "suffix": "mp4",
-            "type": "video", "mediaType": "Video", "bitRate": 2000, "size": 50000000
+            "type": "video", "mediaType": "Video", "bitRate": fallback_metrics["bitRate"], "size": fallback_metrics["size"]
         }})
 
     try:
         real_id = re.sub(r'\D', '', id_str)
         if not real_id: return build_subsonic_response(error={"code": 10, "message": "Invalid ID."})
         song_data = await apple_api.get_song_detail(real_id)
+        await stream_engine.ensure_audio_metrics(real_id, song_data)
         return build_subsonic_response({"song": map_apple_song(song_data, request=request)})
     except Exception as e: 
         return build_subsonic_response(error={"code": 0, "message": str(e)})
 
 STREAM_LOG_DEDUPE = LRUCache(maxsize=256)
+STREAM_DOWNLOAD_TASKS: Dict[str, asyncio.Task] = {}
+MV_LIVE_JOBS: Dict[str, "MVLiveJob"] = {}
+
+class MVLiveJob:
+    def __init__(self, cache_key: str, real_id: str, max_bitrate: int, max_height: int, prefer_lowest_bitrate: bool, file_path: str):
+        self.cache_key = cache_key
+        self.real_id = real_id
+        self.max_bitrate = max_bitrate
+        self.max_height = max_height
+        self.prefer_lowest_bitrate = prefer_lowest_bitrate
+        self.file_path = file_path
+        self.part_path = f"{file_path}.{os.getpid()}.{int(time.time() * 1000000)}.fmp4.part"
+        self.cond = asyncio.Condition()
+        self.written_size = 0
+        self.written_frags = 0
+        self.done = False
+        self.error: Optional[Exception] = None
+        self.task: Optional[asyncio.Task] = None
+
+    def start(self):
+        if self.task is None:
+            self.task = asyncio.create_task(self._run())
+
+    async def _run(self):
+        try:
+            session = await stream_engine.prepare_mv_session(
+                self.real_id,
+                max_bitrate=self.max_bitrate,
+                max_height=self.max_height,
+                prefer_lowest_bitrate=self.prefer_lowest_bitrate
+            )
+            is_mux = session["isMux"]
+            v_stream = await asyncio.to_thread(mv_stream.MVStream, session["video"]["rawInit"], session["video"]["trackBase"], b"vide")
+            a_stream = (
+                await asyncio.to_thread(mv_stream.MVStream, session["audio"]["rawInit"], session["audio"]["trackBase"], b"soun")
+                if session.get("audio") else None
+            )
+            queue = session["queue"]
+            total = len(queue)
+
+            f = open(self.part_path, "wb")
+            try:
+                f.write(session["muxedInit"])
+                f.flush()
+                async with self.cond:
+                    self.written_size = len(session["muxedInit"])
+                    self.cond.notify_all()
+
+                concurrency = min(10, max(1, total))
+                max_window = max(10, concurrency * 2)
+                raw_map: Dict[int, bytes] = {}
+                next_fetch = 0
+                next_write = 0
+                fetch_cond = asyncio.Condition()
+                first_err: List[Optional[Exception]] = [None]
+
+                client = stream_engine._get_mv_http_client()
+                async def _worker():
+                    nonlocal next_fetch
+                    while True:
+                        async with fetch_cond:
+                            while next_fetch < total and (next_fetch - next_write) >= max_window and first_err[0] is None:
+                                await fetch_cond.wait()
+                            if first_err[0] is not None or next_fetch >= total:
+                                return
+                            idx = next_fetch
+                            next_fetch += 1
+
+                        item = queue[idx]
+                        seg = item["seg"]
+                        try:
+                            raw_bytes = await stream_engine._fetch_range_bytes(client, seg["url"], seg["start"], seg["end"])
+                        except Exception as e:
+                            async with fetch_cond:
+                                if first_err[0] is None:
+                                    first_err[0] = e
+                                fetch_cond.notify_all()
+                            return
+
+                        async with fetch_cond:
+                            raw_map[idx] = raw_bytes
+                            fetch_cond.notify_all()
+
+                workers = [asyncio.create_task(_worker()) for _ in range(concurrency)]
+                sequence = 1
+                try:
+                    while next_write < total:
+                        async with fetch_cond:
+                            while next_write not in raw_map and first_err[0] is None:
+                                await fetch_cond.wait()
+                            if first_err[0] is not None:
+                                raise first_err[0]
+                            raw_bytes = raw_map.pop(next_write)
+                            idx = next_write
+                            next_write += 1
+                            fetch_cond.notify_all()
+
+                        item = queue[idx]
+                        seg = item["seg"]
+                        prep = session["video"] if item["track"] == "video" else session["audio"]
+                        st_obj = v_stream if item["track"] == "video" else a_stream
+                        kid_key = f"{seg['prKey']}|{seg['wvKey']}|{seg['fpKey']}"
+                        aes_key = prep["keys"].get(kid_key)
+
+                        clear_frag, n_moof = await asyncio.to_thread(
+                            st_obj.fragment,
+                            raw_bytes,
+                            aes_key,
+                            is_mux,
+                            sequence,
+                            True
+                        )
+                        sequence += n_moof
+                        f.write(clear_frag)
+                        f.flush()
+                        async with self.cond:
+                            self.written_size += len(clear_frag)
+                            self.written_frags += 1
+                            self.cond.notify_all()
+                finally:
+                    for w in workers:
+                        if not w.done():
+                            w.cancel()
+                    await asyncio.gather(*workers, return_exceptions=True)
+            finally:
+                f.close()
+
+            os.replace(self.part_path, self.file_path)
+            async with self.cond:
+                self.done = True
+                self.cond.notify_all()
+        except Exception as e:
+            if os.path.exists(self.part_path):
+                try:
+                    os.remove(self.part_path)
+                except Exception:
+                    pass
+            async with self.cond:
+                self.error = e
+                self.done = True
+                self.cond.notify_all()
+        finally:
+            if MV_LIVE_JOBS.get(self.cache_key) is self:
+                MV_LIVE_JOBS.pop(self.cache_key, None)
+
+def _get_or_start_mv_job(real_id: str, max_bitrate: int, max_height: int = 0, prefer_lowest_bitrate: bool = False) -> Tuple[str, str, Optional[MVLiveJob]]:
+    tmp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp")
+    os.makedirs(tmp_dir, exist_ok=True)
+    br_tag = f"_{max_bitrate}" if max_bitrate > 0 else ""
+    h_tag = f"_h{max_height}" if max_height > 0 else ""
+    l_tag = "_low" if prefer_lowest_bitrate else ""
+    cache_key = f"mv_{real_id}{br_tag}{h_tag}{l_tag}"
+    file_path = os.path.join(tmp_dir, f"{cache_key}.mp4")
+
+    if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
+        return cache_key, file_path, None
+
+    job = MV_LIVE_JOBS.get(cache_key)
+    if job is None or (job.done and job.error is not None):
+        job = MVLiveJob(cache_key, real_id, max_bitrate, max_height, prefer_lowest_bitrate, file_path)
+        MV_LIVE_JOBS[cache_key] = job
+        job.start()
+    return cache_key, file_path, job
+
+async def handle_apple_mv_stream(request: Request, real_id: str, background_tasks: BackgroundTasks):
+    max_br, max_h, prefer_lowest = _parse_hls_limits(request)
+    cache_key, file_path, job = _get_or_start_mv_job(real_id, max_br, max_h, prefer_lowest)
+    cleanup_time = max(int(APP_CONF.get("stream", {}).get("cleanup_time", 300)), 600)
+
+    async def _delete_mv_later(p_file: str, key: str, delay: int):
+        await asyncio.sleep(delay)
+        if key in MV_LIVE_JOBS:
+            return
+        try:
+            if os.path.exists(p_file) and (time.time() - os.path.getmtime(p_file)) >= (delay - 1):
+                os.remove(p_file)
+        except Exception:
+            pass
+
+    background_tasks.add_task(_delete_mv_later, file_path, cache_key, cleanup_time)
+
+    if job is not None and request.method == "HEAD":
+        await stream_engine.prepare_mv_session(real_id, max_bitrate=max_br, max_height=max_h, prefer_lowest_bitrate=prefer_lowest)
+        return Response(
+            status_code=200,
+            headers={
+                "Content-Type": "video/mp4",
+                "Accept-Ranges": "bytes",
+                "Cache-Control": "no-cache"
+            }
+        )
+
+    range_header = request.headers.get("Range")
+    is_open_from_zero = True
+    if range_header:
+        r_str = range_header.strip()
+        m_open = re.fullmatch(r"bytes=0-", r_str)
+        if not m_open:
+            is_open_from_zero = False
+
+    if job is not None and is_open_from_zero:
+        async with job.cond:
+            while job.written_frags < 2 and not job.done:
+                await job.cond.wait()
+            if job.error is not None and job.written_size == 0:
+                raise job.error
+
+        async def _live_fmp4_iterator():
+            try:
+                f = open(job.part_path, "rb")
+            except FileNotFoundError:
+                f = open(file_path, "rb")
+            pos = 0
+            try:
+                while True:
+                    async with job.cond:
+                        while pos >= job.written_size and not job.done:
+                            await job.cond.wait()
+                        target = job.written_size
+                        is_done = job.done
+                        err = job.error
+                    if pos < target:
+                        f.seek(pos)
+                        while pos < target:
+                            chunk = f.read(min(65536, target - pos))
+                            if not chunk:
+                                break
+                            pos += len(chunk)
+                            yield chunk
+                    elif is_done:
+                        if err is not None:
+                            print(f"❌ [MV 实时传输异常] ID={real_id}: {err}")
+                        break
+            finally:
+                f.close()
+
+        return StreamingResponse(
+            _live_fmp4_iterator(),
+            media_type="video/mp4",
+            status_code=200,
+            headers={
+                "Content-Type": "video/mp4",
+                "Cache-Control": "no-cache",
+                "Accept-Ranges": "none"
+            }
+        )
+
+    if job is not None:
+        async with job.cond:
+            while not job.done:
+                await job.cond.wait()
+            if job.error is not None:
+                raise job.error
+
+    if not os.path.exists(file_path):
+        return Response(status_code=503)
+
+    try:
+        os.utime(file_path, None)
+    except Exception:
+        pass
+
+    file_size = os.path.getsize(file_path)
+    if file_size <= 0:
+        return Response(status_code=503)
+
+    start_byte, end_byte, is_partial, range_ok = _parse_range_header(range_header, file_size)
+    if not range_ok:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+    content_length = end_byte - start_byte + 1
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
+        "Content-Type": "video/mp4",
+        "Content-Length": str(content_length)
+    }
+    if is_partial:
+        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
+
+    if request.method == "HEAD":
+        return Response(status_code=206 if is_partial else 200, headers=headers)
+
+    def file_iterator():
+        with open(file_path, "rb") as f:
+            f.seek(start_byte)
+            bytes_left = content_length
+            while bytes_left > 0:
+                chunk = f.read(min(131072, bytes_left))
+                if not chunk:
+                    break
+                yield chunk
+                bytes_left -= len(chunk)
+
+    return StreamingResponse(
+        file_iterator(),
+        media_type="video/mp4",
+        status_code=206 if is_partial else 200,
+        headers=headers
+    )
+
 async def handle_apple_stream(request: Request, real_id: str, background_tasks: BackgroundTasks, is_video: bool = False):
+    if is_video:
+        return await handle_apple_mv_stream(request, real_id, background_tasks)
     prefer_quality = STREAM_QUALITY
-    track_info = await stream_engine.resolve_track(real_id, prefer_quality=prefer_quality, is_video=is_video)
+    track_info = await stream_engine.resolve_track(real_id, prefer_quality=prefer_quality, is_video=False)
     codec_tag = track_info.get("codecs", "unknown")
 
     now_ts = time.time()
     last_log_ts = STREAM_LOG_DEDUPE.get(real_id, 0)
     if int(now_ts - last_log_ts) >= 30:
         STREAM_LOG_DEDUPE[real_id] = now_ts
-        print(f"✅ [Wrapper DEBUG] 曲目 ID={real_id} ({codec_tag}) 正在下载与解密中...")
+        print(f"✅ [Wrapper DEBUG] 曲目 ID={real_id} ({codec_tag}) 正在边解边传输...")
 
-    def fix_fmp4_duration(init_bytes: bytes, total_duration_sec: float) -> bytes:
-        data = bytearray(init_bytes)
-        movie_timescale = 1000
-        mvhd_idx = data.find(b'mvhd')
-        if mvhd_idx != -1:
-            mv_v = data[mvhd_idx + 4]
-            ts_off = mvhd_idx + 16 if mv_v == 0 else mvhd_idx + 24
-            movie_timescale = int.from_bytes(data[ts_off:ts_off+4], 'big')
-        
-        def patch_box(box_name: bytes, is_tkhd=False):
-            idx = data.find(box_name)
-            if idx == -1: return
-            version = data[idx + 4]
-            
-            if is_tkhd:
-                dur_offset = (idx + 24) if version == 0 else (idx + 32)
-                new_dur = int(total_duration_sec * movie_timescale)
-                if version == 0: data[dur_offset:dur_offset+4] = new_dur.to_bytes(4, 'big')
-                else: data[dur_offset:dur_offset+8] = new_dur.to_bytes(8, 'big')
-                return
+    layout = stream_engine.build_audio_layout(track_info)
+    if layout is not None:
+        entries, total_size = layout
+        stream_engine.record_audio_file_size(real_id, prefer_quality, total_size, track_info)
+        await stream_engine.ensure_track_keys(track_info, real_id)
 
-            ts_off = (idx + 16) if version == 0 else (idx + 24)
-            dur_off = (idx + 20) if version == 0 else (idx + 28)
-            ts = int.from_bytes(data[ts_off:ts_off+4], 'big')
-            new_dur = int(total_duration_sec * ts)
-            if version == 0: data[dur_off:dur_off+4] = new_dur.to_bytes(4, 'big')
-            else: data[dur_off:dur_off+8] = new_dur.to_bytes(8, 'big')
+        range_header = request.headers.get("Range")
+        start_byte, end_byte, is_partial, range_ok = _parse_range_header(range_header, total_size)
+        if not range_ok:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{total_size}"})
 
-        try:
-            patch_box(b'mvhd')
-            patch_box(b'tkhd', is_tkhd=True)
-            patch_box(b'mdhd')
-        except Exception:
-            pass
-        return bytes(data)
+        content_length = end_byte - start_byte + 1
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Cache-Control": "no-cache",
+            "Content-Type": "audio/mp4",
+            "Content-Length": str(content_length)
+        }
+        if is_partial:
+            headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{total_size}"
+
+        if request.method == "HEAD":
+            stream_engine.prefetch_audio_segments(track_info, 0, count=6)
+            return Response(status_code=206 if is_partial else 200, headers=headers)
+
+        first_idx = 0
+        for idx, entry in enumerate(entries):
+            if entry["end"] >= start_byte:
+                first_idx = idx
+                break
+
+        first_entry = entries[first_idx]
+        if first_entry["kind"] == "init":
+            first_buf = await stream_engine.get_audio_init_bytes(track_info)
+            stream_engine.prefetch_audio_segments(track_info, 0, count=6)
+        else:
+            sidx = first_entry["seg_idx"]
+            first_buf = await stream_engine.get_audio_segment_bytes(track_info, sidx)
+            stream_engine.prefetch_audio_segments(track_info, sidx + 1, count=6)
+
+        async def audio_stream_iterator():
+            for i in range(first_idx, len(entries)):
+                entry = entries[i]
+                if entry["start"] > end_byte:
+                    break
+                if i == first_idx:
+                    buf = first_buf
+                elif entry["kind"] == "init":
+                    buf = await stream_engine.get_audio_init_bytes(track_info)
+                else:
+                    sidx = entry["seg_idx"]
+                    stream_engine.prefetch_audio_segments(track_info, sidx + 1, count=6)
+                    buf = await stream_engine.get_audio_segment_bytes(track_info, sidx)
+                rel_start = max(0, start_byte - entry["start"])
+                rel_end = min(len(buf), end_byte - entry["start"] + 1)
+                pos = rel_start
+                while pos < rel_end:
+                    nxt = min(pos + 65536, rel_end)
+                    yield buf[pos:nxt]
+                    pos = nxt
+
+        return StreamingResponse(
+            audio_stream_iterator(),
+            media_type="audio/mp4",
+            status_code=206 if is_partial else 200,
+            headers=headers
+        )
 
     tmp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmp")
     os.makedirs(tmp_dir, exist_ok=True)
-    file_path = os.path.join(tmp_dir, f"{real_id}.m4a")
-    part_path = f"{file_path}.part"
+    ext = "mp4" if is_video else "m4a"
+    media_type = "video/mp4" if is_video else "audio/mp4"
+    cache_key = f"{'mv_' if is_video else ''}{real_id}_{prefer_quality}"
+    file_path = os.path.join(tmp_dir, f"{cache_key}.{ext}")
+
+    async def _download_track():
+        valid_segments = track_info["segments"]
+        seen_uris = set()
+        for seg in valid_segments:
+            if seg.get("key") == "track":
+                t_uri = seg.get("keyUri") or track_info.get("keyUri")
+                if t_uri and t_uri not in seen_uris:
+                    seen_uris.add(t_uri)
+                    t_iv = seg.get("keyIv") or track_info.get("keyIv")
+                    fb_sid = track_info.get("songId") or real_id
+                    pair = await asyncio.to_thread(stream_engine.get_aes_key, track_info["adamId"], t_uri, False, t_iv, fb_sid)
+                    if pair is None:
+                        pair = await asyncio.to_thread(stream_engine.get_aes_key, track_info["adamId"], t_uri, True, t_iv, fb_sid)
+                    if pair is None:
+                        raise RuntimeError(f"无法获取曲目 {track_info['adamId']} 的 AES 解密密钥 (uri={t_uri})")
+
+        part_path = f"{file_path}.{os.getpid()}.{int(time.time() * 1000000)}.part"
+        try:
+            client = stream_engine._get_audio_http_client()
+            patched_init = await stream_engine.get_patched_init(track_info, client)
+            total_dur = float(track_info.get("duration", 0))
+            if total_dur > 0:
+                patched_init = stream_engine.fix_fmp4_duration(patched_init, total_dur)
+
+            pending_tasks = []
+            try:
+                with open(part_path, "wb") as f:
+                    f.write(patched_init)
+                    CONCURRENCY = 5
+                    seg_idx = 0
+
+                    async def fetch_and_decrypt(seg_info):
+                        return await stream_engine.decrypt_segment(track_info, seg_info, patched_init, client)
+
+                    while seg_idx < len(valid_segments) or pending_tasks:
+                        while len(pending_tasks) < CONCURRENCY and seg_idx < len(valid_segments):
+                            task = asyncio.create_task(fetch_and_decrypt(valid_segments[seg_idx]))
+                            pending_tasks.append(task)
+                            seg_idx += 1
+
+                        if pending_tasks:
+                            decrypted_seg = await pending_tasks.pop(0)
+                            f.write(decrypted_seg)
+            finally:
+                if pending_tasks:
+                    for t in pending_tasks:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+
+            os.replace(part_path, file_path)
+        except BaseException:
+            if os.path.exists(part_path):
+                try:
+                    os.remove(part_path)
+                except Exception:
+                    pass
+            raise
 
     if not os.path.exists(file_path):
-        async with httpx.AsyncClient(verify=False, timeout=15.0) as temp_client:
-            patched_init = await stream_engine.get_patched_init(track_info, temp_client)
-            
-        total_dur = float(track_info.get("duration", 0))
-        if total_dur > 0:
-            patched_init = fix_fmp4_duration(patched_init, total_dur)
-            
-        async with httpx.AsyncClient(timeout=60.0, verify=False, limits=httpx.Limits(max_connections=20)) as client:
-            with open(part_path, "wb") as f:
-                f.write(patched_init)
-                valid_segments = track_info["segments"]
-                
-                # 下载分片数
-                CONCURRENCY = 5
-                seg_idx = 0
-                pending_tasks = []
-                
-                async def fetch_and_decrypt(seg_info):
-                    return await stream_engine.decrypt_segment(track_info, seg_info, patched_init, client)
-                    
-                while seg_idx < len(valid_segments) or pending_tasks:
-                    while len(pending_tasks) < CONCURRENCY and seg_idx < len(valid_segments):
-                        task = asyncio.create_task(fetch_and_decrypt(valid_segments[seg_idx]))
-                        pending_tasks.append(task)
-                        seg_idx += 1
-                        
-                    if pending_tasks:
-                        decrypted_seg = await pending_tasks.pop(0)
-                        await asyncio.sleep(0.01)
-                        f.write(decrypted_seg)
-        
-        os.rename(part_path, file_path)
+        dl_task = STREAM_DOWNLOAD_TASKS.get(cache_key)
+        if dl_task is None or dl_task.done():
+            dl_task = asyncio.create_task(_download_track())
+            STREAM_DOWNLOAD_TASKS[cache_key] = dl_task
+
+            def _clear_task(t, k=cache_key):
+                if STREAM_DOWNLOAD_TASKS.get(k) is t:
+                    STREAM_DOWNLOAD_TASKS.pop(k, None)
+                if not t.cancelled():
+                    try:
+                        t.exception()
+                    except Exception:
+                        pass
+
+            dl_task.add_done_callback(_clear_task)
+        await asyncio.shield(dl_task)
+
+    try:
+        os.utime(file_path, None)
+    except Exception:
+        pass
 
     cleanup_time = APP_CONF.get("stream", {}).get("cleanup_time", 300)
 
-    async def delete_file_later(p_file: str, p_part: str, delay: int):
+    async def delete_file_later(p_file: str, key: str, delay: int):
         await asyncio.sleep(delay)
-        for path in [p_file, p_part]:
-            try:
-                if os.path.exists(path):
-                    os.remove(path)
-            except:
-                pass
+        if key in STREAM_DOWNLOAD_TASKS:
+            return
+        try:
+            if os.path.exists(p_file) and (time.time() - os.path.getmtime(p_file)) >= (delay - 1):
+                os.remove(p_file)
+        except Exception:
+            pass
 
-    background_tasks.add_task(delete_file_later, file_path, part_path, cleanup_time)
+    background_tasks.add_task(delete_file_later, file_path, cache_key, cleanup_time)
 
     file_size = os.path.getsize(file_path)
-    range_header = request.headers.get("Range")
-    start_byte = 0
-    end_byte = file_size - 1
+    if file_size <= 0:
+        return Response(status_code=503)
+    if not is_video:
+        stream_engine.record_audio_file_size(real_id, prefer_quality, file_size, track_info)
 
-    if range_header:
-        m = re.match(r"bytes=(\d+)-(\d*)", range_header.strip())
-        if m:
-            start_byte = int(m.group(1))
-            if m.group(2):
-                end_byte = min(int(m.group(2)), file_size - 1)
-                
+    range_header = request.headers.get("Range")
+    start_byte, end_byte, is_partial, range_ok = _parse_range_header(range_header, file_size)
+    if not range_ok:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
+
     content_length = end_byte - start_byte + 1
+
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-cache",
+        "Content-Type": media_type,
+        "Content-Length": str(content_length)
+    }
+
+    if is_partial:
+        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
+
+    if request.method == "HEAD":
+        return Response(status_code=206 if is_partial else 200, headers=headers)
 
     def file_iterator():
         with open(file_path, "rb") as f:
@@ -1487,45 +2036,40 @@ async def handle_apple_stream(request: Request, real_id: str, background_tasks: 
                 yield chunk
                 bytes_left -= len(chunk)
 
-    headers = {
-        "Accept-Ranges": "bytes",
-        "Cache-Control": "no-cache",
-        "Content-Type": "audio/mp4",
-        "Content-Length": str(content_length)
-    }
-    
-    if range_header:
-        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{file_size}"
-        return StreamingResponse(file_iterator(), media_type="audio/mp4", status_code=206, headers=headers)
-    else:
-        return StreamingResponse(file_iterator(), media_type="audio/mp4", status_code=200, headers=headers)
+    return StreamingResponse(
+        file_iterator(),
+        media_type=media_type,
+        status_code=206 if is_partial else 200,
+        headers=headers
+    )
 
-@app.api_route("/rest/stream", methods=["GET", "POST"])
-@app.api_route("/rest/stream.view", methods=["GET", "POST"])
+@app.api_route("/rest/stream", methods=["GET", "POST", "HEAD"])
+@app.api_route("/rest/stream.view", methods=["GET", "POST", "HEAD"])
+@app.api_route("/rest/download", methods=["GET", "POST", "HEAD"])
+@app.api_route("/rest/download.view", methods=["GET", "POST", "HEAD"])
 async def get_stream(request: Request, background_tasks: BackgroundTasks):
     id_str = request.query_params.get("id")
     if not id_str: return Response(status_code=400)
     try:
         id_s = str(id_str)
-        is_video = id_s.startswith("vido_") or id_s.startswith("mv_") or id_s.startswith("nmv_")
+        is_video = is_video_id(id_s)
         real_id = re.sub(r'\D', '', id_s)
         if not real_id: return Response(status_code=404)
+        if is_video and "download" not in request.url.path.lower():
+            q_params = dict(request.query_params)
+            if is_amcfy_client(request):
+                if not q_params.get("maxHeight"):
+                    q_params["maxHeight"] = "1080"
+                q_params["lowBr"] = "1"
+            target_url = f"/rest/hls.m3u8?{urllib.parse.urlencode(q_params)}"
+            return RedirectResponse(url=target_url, status_code=303 if request.method == "POST" else 302)
         return await handle_apple_stream(request, real_id, background_tasks, is_video=is_video)
     except Exception as e:
         print(f"❌ [流解析异常] ID={id_str}: {e}")
         return Response(status_code=503)
 
 async def handle_feishin_stream_meta(request: Request, real_id: str, is_video: bool = False):
-    def _clean_auth(val: Optional[str]) -> Optional[str]:
-        if not val or str(val).strip().lower() in ("undefined", "null", "none"):
-            return None
-        return val
-
-    u = _clean_auth(request.query_params.get("u")) or get_current_user(request)
-    p = _clean_auth(request.query_params.get("p"))
-    t = _clean_auth(request.query_params.get("t"))
-    s = _clean_auth(request.query_params.get("s"))
-    if os.path.exists("user.txt") and not verify_user(u, password=p, token=t, salt=s):
+    if not _verify_feishin_request(request):
         return JSONResponse(status_code=401, content={"error": "Unauthorized"})
 
     prefer_quality = request.query_params.get("quality") or STREAM_QUALITY
@@ -1546,7 +2090,7 @@ async def get_feishin_stream_meta(request: Request):
     if not id_str: return Response(status_code=400)
     try:
         id_s = str(id_str)
-        is_video = id_s.startswith("vido_") or id_s.startswith("mv_") or id_s.startswith("nmv_")
+        is_video = is_video_id(id_s)
         real_id = re.sub(r'\D', '', id_s)
         if not real_id: return Response(status_code=404)
         return await handle_feishin_stream_meta(request, real_id, is_video=is_video)
@@ -1759,21 +2303,61 @@ async def get_lyrics(request: Request):
 @app.api_route("/rest/getArtistInfo.view", methods=["GET", "POST"])
 @app.api_route("/rest/getArtistInfo2", methods=["GET", "POST"])
 @app.api_route("/rest/getArtistInfo2.view", methods=["GET", "POST"])
-async def get_artist_info_all(request: Request, id: str = Query(...)):
+async def get_artist_info_all(request: Request, id: str = Query(None)):
     try:
         import urllib.parse
         import re
 
+        req_count = request.query_params.get("count")
+        if request.method == "POST" and (not id or not req_count):
+            try:
+                ct = request.headers.get("content-type", "")
+                if "application/json" in ct:
+                    body = await request.json()
+                    if isinstance(body, dict):
+                        id = id or body.get("id")
+                        req_count = req_count or body.get("count")
+                elif "form" in ct:
+                    form = await request.form()
+                    id = id or form.get("id")
+                    req_count = req_count or form.get("count")
+            except Exception:
+                pass
+        if not id:
+            return build_subsonic_response(error={"code": 10, "message": "ID is required."})
+        id = str(id)
+
         if id.startswith("similar-"):
-            ...
+            source_album_id = re.sub(r'\D', '', id[len("similar-"):].split("_ctx_")[0])
+            pic_url = NAVIDROME_COVER_MAP.get(id) or NAVIDROME_COVER_MAP.get(source_album_id) or ""
+            desc = ""
+            if source_album_id:
+                try:
+                    album_data = await apple_api.get_album_detail(source_album_id)
+                    attr = album_data.get("attributes", {})
+                    fetched_pic = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
+                    if fetched_pic:
+                        pic_url = fetched_pic
+                    desc = await apple_api.get_album_description(source_album_id, album_data)
+                except Exception:
+                    pass
+            if pic_url:
+                NAVIDROME_COVER_MAP[id] = pic_url
+                NAVIDROME_COVER_MAP[f"ar-{id}"] = pic_url
+                if source_album_id:
+                    NAVIDROME_COVER_MAP[source_album_id] = pic_url
             info_node = {"biography": desc, "musicBrainzId": "", "lastFmUrl": "", "smallImageUrl": pic_url, "mediumImageUrl": pic_url, "largeImageUrl": pic_url, "similarArtist": []}
             return build_subsonic_response({"artistInfo2": info_node} if "getArtistInfo2" in request.url.path else {"artistInfo": info_node})
 
         v_meta = get_virtual_artist_meta(id)
         if v_meta:
             pic_url = await get_virtual_artist_cover(v_meta["id"])
-            atmos_albums = await apple_api.get_atmos_albums()
-            desc = f"Apple Music 杜比全景声专辑 ({len(atmos_albums)})"
+            if v_meta["type"] == "mv":
+                mv_items = await apple_api.get_mv_room_items()
+                desc = f"Apple Music 独家音乐会与 MV 播放列表 ({len(mv_items)})"
+            else:
+                atmos_albums = await apple_api.get_atmos_albums()
+                desc = f"Apple Music 杜比全景声专辑 ({len(atmos_albums)})"
             if pic_url:
                 NAVIDROME_COVER_MAP[id] = pic_url
                 NAVIDROME_COVER_MAP[f"ar-{id}"] = pic_url
@@ -1807,7 +2391,7 @@ async def get_artist_info_all(request: Request, id: str = Query(...)):
         attr = artist_data.get("attributes", {})
         artist_name = attr.get("name", "")
         try:
-            count = max(int(request.query_params.get("count", 20)), 1)
+            count = max(int(req_count if req_count is not None else 20), 1)
         except Exception:
             count = 20
 
@@ -1835,9 +2419,39 @@ async def get_artist_info_all(request: Request, id: str = Query(...)):
 @app.api_route("/rest/getAlbumInfo.view", methods=["GET", "POST"])
 @app.api_route("/rest/getAlbumInfo2", methods=["GET", "POST"])
 @app.api_route("/rest/getAlbumInfo2.view", methods=["GET", "POST"])
-async def get_album_info_all(request: Request, id: str = Query(...)):
+async def get_album_info_all(request: Request, id: str = Query(None)):
     try:
+        if request.method == "POST" and not id:
+            try:
+                ct = request.headers.get("content-type", "")
+                if "application/json" in ct:
+                    body = await request.json()
+                    if isinstance(body, dict):
+                        id = body.get("id")
+                elif "form" in ct:
+                    form = await request.form()
+                    id = form.get("id")
+            except Exception:
+                pass
+        if not id:
+            return build_subsonic_response(error={"code": 10, "message": "ID is required."})
+        id = str(id)
         clean_id = id[3:] if id.startswith("al-") else id
+        if clean_id.startswith("apple_pl_"):
+            pl_id = clean_id[len("apple_pl_"):]
+            pl_data = await apple_api.get_apple_playlist_detail(pl_id)
+            attr = pl_data.get("attributes") or {}
+            pic_url = apple_api.format_artwork((attr.get("artwork") or {}).get("url", ""))
+            notes = attr.get("editorialNotes") or attr.get("description") or {}
+            desc = re.sub(r'<[^>]+>', '', str((notes.get("standard") or notes.get("short") or "") if isinstance(notes, dict) else notes)).strip()
+            return build_subsonic_response({"albumInfo": {"notes": desc, "musicBrainzId": "", "lastFmUrl": "", "smallImageUrl": pic_url, "mediumImageUrl": pic_url, "largeImageUrl": pic_url}})
+        if clean_id.startswith("virtual_mv_room_"):
+            room_id = clean_id[len("virtual_mv_room_"):]
+            room_item = await apple_api.get_mv_room_videos(room_id)
+            attr = room_item.get("attributes") or {}
+            pic_url = apple_api.format_artwork((attr.get("artwork") or {}).get("url", ""))
+            desc = str((attr.get("editorialNotes") or {}).get("standard") or "")
+            return build_subsonic_response({"albumInfo": {"notes": desc, "musicBrainzId": "", "lastFmUrl": "", "smallImageUrl": pic_url, "mediumImageUrl": pic_url, "largeImageUrl": pic_url}})
         real_id = re.sub(r'\D', '', clean_id.split("_ctx_")[0])
         if not real_id or real_id == "0":
             return build_subsonic_response({"albumInfo": {"notes": "", "musicBrainzId": "", "lastFmUrl": "", "smallImageUrl": "", "mediumImageUrl": "", "largeImageUrl": ""}})
@@ -1958,7 +2572,40 @@ async def search3(request: Request):
 async def get_album_and_dir(request: Request):
     id_str = request.query_params.get("id")
     if not id_str: return build_subsonic_response(error={"code": 10, "message": "ID is required."})
-    
+
+    if id_str == "videos":
+        current_user = get_current_user(request)
+        videos_raw = await apple_api.get_featured_music_videos(limit=100)
+        songs = [
+            format_subsonic_video_item(v, album_id="videos", track_num=idx + 1, current_user=current_user)
+            for idx, v in enumerate(videos_raw)
+        ]
+        if "getMusicDirectory" in request.url.path:
+            return build_subsonic_response({"directory": {"id": "videos", "parent": "1", "name": "★ Videos ★", "child": songs}})
+        album_node = {
+            "id": "videos", "name": "★ Videos ★", "artist": "Apple Music",
+            "artistId": "0", "songCount": len(songs),
+            "duration": sum(s.get("duration", 0) for s in songs),
+            "coverArt": songs[0]["coverArt"] if songs else "videos", "song": songs
+        }
+        return build_subsonic_response({"album": album_node})
+
+    if is_video_id(id_str):
+        current_user = get_current_user(request)
+        real_mv_id = re.sub(r'\D', '', id_str)
+        if real_mv_id:
+            mv_data = await apple_api.get_music_video_detail(real_mv_id)
+            if isinstance(mv_data, dict) and mv_data.get("attributes"):
+                vid_item = format_subsonic_video_item(mv_data, album_id=id_str, track_num=1, current_user=current_user)
+                if "getMusicDirectory" in request.url.path:
+                    return build_subsonic_response({"directory": {"id": id_str, "parent": "videos", "name": vid_item["title"], "child": [vid_item]}})
+                album_node = {
+                    "id": id_str, "name": vid_item["title"], "artist": vid_item["artist"],
+                    "artistId": vid_item["artistId"], "songCount": 1,
+                    "duration": vid_item["duration"], "coverArt": vid_item["coverArt"], "song": [vid_item]
+                }
+                return build_subsonic_response({"album": album_node})
+
     if id_str.startswith("virtual_mv_album_") or id_str.startswith("video_album_"):
         real_artist_id = id_str.replace("virtual_mv_album_", "").replace("video_album_", "")
         display_artist = "Artist"
@@ -1978,6 +2625,67 @@ async def get_album_and_dir(request: Request):
         album_node = {
             "id": id_str, "name": "★ Videos ★", "artist": display_artist,
             "artistId": f"artist_{real_artist_id}", "songCount": len(songs),
+            "duration": sum(s.get("duration", 0) for s in songs),
+            "coverArt": id_str, "song": songs
+        }
+        return build_subsonic_response({"album": album_node})
+
+    if id_str.startswith("apple_pl_"):
+        pl_id = id_str[len("apple_pl_"):]
+        pl_data = await apple_api.get_apple_playlist_detail(pl_id)
+        attr = pl_data.get("attributes") or {}
+        pl_name = str(attr.get("name") or pl_id)
+        curator = str(attr.get("curatorName") or "Apple Music")
+        pic_url = apple_api.format_artwork((attr.get("artwork") or {}).get("url", ""))
+        if pic_url:
+            NAVIDROME_COVER_MAP[id_str] = pic_url
+        tracks_raw = pl_data.get("tracks") or []
+        songs = []
+        for idx, t in enumerate(tracks_raw):
+            if not isinstance(t, dict) or not t.get("attributes"):
+                continue
+            if t.get("type") == "music-videos":
+                item = map_apple_video(t, album_id=id_str, track_num=idx + 1)
+                item["album"] = pl_name
+                songs.append(item)
+            else:
+                item = map_apple_song(t, request=request)
+                item["parent"] = id_str
+                item["albumId"] = id_str
+                item["track"] = idx + 1
+                songs.append(item)
+        if "getMusicDirectory" in request.url.path:
+            return build_subsonic_response({"directory": {"id": id_str, "parent": "1", "name": pl_name, "child": songs}})
+        notes = attr.get("editorialNotes") or attr.get("description") or {}
+        desc = re.sub(r'<[^>]+>', '', str((notes.get("standard") or notes.get("short") or "") if isinstance(notes, dict) else notes)).strip()
+        album_node = {
+            "id": id_str, "name": pl_name, "artist": curator,
+            "artistId": "virtual_artist_mv", "songCount": len(songs),
+            "duration": sum(s.get("duration", 0) for s in songs),
+            "coverArt": id_str, "comment": desc, "song": songs, "releaseType": "album"
+        }
+        return build_subsonic_response({"album": album_node})
+
+    if id_str.startswith("virtual_mv_room_"):
+        room_id = id_str[len("virtual_mv_room_"):]
+        room_item = await apple_api.get_mv_room_videos(room_id)
+        attr = room_item.get("attributes") or {}
+        room_name = str(attr.get("name") or "★ Videos ★")
+        pic_url = apple_api.format_artwork((attr.get("artwork") or {}).get("url", ""))
+        if pic_url:
+            NAVIDROME_COVER_MAP[id_str] = pic_url
+        videos_raw = room_item.get("videos") or []
+        songs = [
+            map_apple_video(v, album_id=id_str, track_num=idx + 1)
+            for idx, v in enumerate(videos_raw)
+        ]
+        for s in songs:
+            s["album"] = room_name
+        if "getMusicDirectory" in request.url.path:
+            return build_subsonic_response({"directory": {"id": id_str, "parent": "1", "name": room_name, "child": songs}})
+        album_node = {
+            "id": id_str, "name": room_name, "artist": "MV视频",
+            "artistId": "virtual_artist_mv", "songCount": len(songs),
             "duration": sum(s.get("duration", 0) for s in songs),
             "coverArt": id_str, "song": songs
         }
@@ -2127,28 +2835,31 @@ async def get_artist(request: Request):
     v_meta = get_virtual_artist_meta(id_str)
     if v_meta:
         subsonic_albums = []
-        atmos_albums_raw = await apple_api.get_atmos_albums()
-        for al in atmos_albums_raw:
+        raw_items = await (apple_api.get_mv_room_items() if v_meta["type"] == "mv" else apple_api.get_atmos_albums())
+        for al in raw_items:
             attr = al.get("attributes", {})
             al_id = str(al.get("id", ""))
-            pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
+            pic_url = apple_api.format_artwork((attr.get("artwork") or {}).get("url", ""))
             if pic_url:
                 NAVIDROME_COVER_MAP[al_id] = pic_url
-            al_artist_id = "0"
-            rels = al.get("relationships", {})
-            if "artists" in rels and rels["artists"].get("data"):
-                al_artist_id = str(rels["artists"]["data"][0].get("id", "0"))
-            if al_artist_id == "0":
-                artist_url = attr.get("artistUrl", "")
-                if artist_url:
-                    m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
-                    if m:
-                        al_artist_id = m.group(1)
-            al_artist_name = attr.get("artistName", "Unknown")
-            if al_artist_id == "0" and al_artist_name and al_artist_name != "Unknown":
-                formatted_artist_id = f"artist_name_{urllib.parse.quote(al_artist_name)}"
+            al_artist_name = attr.get("artistName", v_meta["name"])
+            if v_meta["type"] == "mv" and al.get("type") in ("mv_playlist", "mv_room_videos"):
+                formatted_artist_id = v_meta["id"]
             else:
-                formatted_artist_id = f"artist_{al_artist_id}" if al_artist_id != "0" else "0"
+                al_artist_id = "0"
+                rels = al.get("relationships", {})
+                if "artists" in rels and rels["artists"].get("data"):
+                    al_artist_id = str(rels["artists"]["data"][0].get("id", "0"))
+                if al_artist_id == "0":
+                    artist_url = attr.get("artistUrl", "")
+                    if artist_url:
+                        m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
+                        if m:
+                            al_artist_id = m.group(1)
+                if al_artist_id == "0" and al_artist_name and al_artist_name != "Unknown":
+                    formatted_artist_id = f"artist_name_{urllib.parse.quote(al_artist_name)}"
+                else:
+                    formatted_artist_id = f"artist_{al_artist_id}" if al_artist_id != "0" else v_meta["id"]
             al_name = attr.get("name", "Unknown")
             track_count = attr.get("trackCount", 1)
             is_single = attr.get("isSingle", False)
@@ -2157,10 +2868,10 @@ async def get_artist(request: Request):
                 release_type = "ep"
             elif " - Single" in al_name or al_name.endswith(" Single") or is_single:
                 release_type = "ep" if track_count >= 2 else "single"
-            release_date = attr.get("releaseDate", "2024-01-01")
+            release_date = str(attr.get("releaseDate") or "2024-01-01")[:10]
             year_val = 2024
             try:
-                year_val = int(str(release_date)[:4])
+                year_val = int(release_date[:4])
             except: pass
             subsonic_albums.append({
                 "id": al_id, "name": al_name,
@@ -2208,13 +2919,14 @@ async def get_artist(request: Request):
         )
         artist_name = artist_data.get("attributes", {}).get("name", "Artist")
 
-        virtual_mv_album_id = f"video_album_{real_id}"
-        subsonic_albums.append({
-            "id": virtual_mv_album_id, "name": "★ Videos ★", "artist": artist_name,                
-            "artistId": artist_cache_key, "coverArt": artist_cache_key, 
-            "songCount": len(artist_videos), "duration": sum(int(v.get("attributes", {}).get("durationInMillis", 0)) // 1000 for v in artist_videos),
-            "year": 2099, "created": "2099-01-01T00:00:00.000Z" 
-        })
+        if artist_videos:
+            virtual_mv_album_id = f"video_album_{real_id}"
+            subsonic_albums.append({
+                "id": virtual_mv_album_id, "name": "★ Videos ★", "artist": artist_name,
+                "artistId": artist_cache_key, "coverArt": artist_cache_key,
+                "songCount": len(artist_videos), "duration": sum(int(v.get("attributes", {}).get("durationInMillis", 0)) // 1000 for v in artist_videos),
+                "year": 2099, "created": "2099-01-01T00:00:00.000Z"
+            })
         
         for al in all_valid_albums_raw:
             attr = al.get("attributes", {})
@@ -2262,10 +2974,51 @@ async def get_artist(request: Request):
     except Exception as e: 
         return Response(status_code=503, content="Service Unavailable.")
 
+def refresh_playlist_track_metrics(track_obj: dict) -> dict:
+    song_id = str(track_obj.get("id", ""))
+    dur_sec = int(track_obj.get("duration") or 0)
+    dur_ms = dur_sec * 1000
+    is_vid = (
+        is_video_id(song_id)
+        or bool(track_obj.get("isVideo"))
+        or bool(track_obj.get("hasVideo"))
+    )
+    if is_vid:
+        real_mv_id = re.sub(r'\D', '', song_id)
+        vm = stream_engine.estimate_video_metrics(real_mv_id, {"durationInMillis": dur_ms})
+        track_obj["size"] = vm["size"]
+        track_obj["bitRate"] = vm["bitRate"]
+        track_obj["bit_rate"] = vm["bitRate"]
+    else:
+        real_sid = re.sub(r'\D', '', song_id)
+        traits = ["lossless"]
+        if track_obj.get("isHiRes") or track_obj.get("hires"):
+            traits.append("hi-res-lossless")
+        is_atmos = str(track_obj.get("codec") or "").lower() == "atmos"
+        am = stream_engine.estimate_audio_metrics(
+            real_sid,
+            {"durationInMillis": dur_ms, "audioTraits": traits},
+            force_atmos=is_atmos
+        )
+        track_obj["size"] = am["size"]
+        track_obj["bitRate"] = am["bitRate"]
+        track_obj["bit_rate"] = am["bitRate"]
+        track_obj["sampleRate"] = am["sampleRate"]
+        track_obj["sample_rate"] = am["sampleRate"]
+        track_obj["samplingRate"] = am["sampleRate"]
+        track_obj["bitDepth"] = am["bitDepth"]
+        track_obj["bit_depth"] = am["bitDepth"]
+        track_obj["channels"] = am["channels"]
+        track_obj["channelCount"] = am["channels"]
+    return track_obj
+
 def format_subsonic_playlist(pl: dict, current_user: str):
     tracks = db.get_playlist_tracks(pl["id"])
     cover_id = str(pl["id"]) 
+    total_size = 0
     if tracks:
+        for track in tracks:
+            total_size += refresh_playlist_track_metrics(dict(track)).get("size", 0)
         for track in reversed(tracks):
             cid = str(track.get("coverArt", "0"))
             if cid and cid != "0":
@@ -2275,6 +3028,7 @@ def format_subsonic_playlist(pl: dict, current_user: str):
     return {
         "id": str(pl["id"]), "name": str(pl.get("name", "")), "owner": real_owner,
         "public": False, "songCount": int(pl.get("song_count", 0)), "duration": int(pl.get("duration", 0)),
+        "size": total_size,
         "created": time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(pl.get("created", time.time()))),
         "changed": time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(pl.get("updated", time.time()))),
         "coverArt": cover_id, "allowedUser": True, "isOwner": True      
@@ -2303,10 +3057,12 @@ async def sub_get_playlist(request: Request, id: str = Query(...)):
         is_feishin = True
 
     formatted_tracks = []
+    total_size = 0
     for t in tracks:
-        track_obj = dict(t)
+        track_obj = refresh_playlist_track_metrics(dict(t))
+        total_size += track_obj.get("size", 0)
         song_id = str(track_obj.get("id", ""))
-        if song_id.startswith("vido_") or song_id.startswith("mv_") or song_id.startswith("nmv_"):
+        if is_video_id(song_id):
             real_mv_id = re.sub(r'\D', '', song_id)
             cur_path = str(track_obj.get("path") or "")
             if "/music-video/" not in cur_path:
@@ -2332,7 +3088,8 @@ async def sub_get_playlist(request: Request, id: str = Query(...)):
             allowed_keys = [
                 "id", "parent", "isDir", "title", "album", "artist", "track",
                 "year", "genre", "coverArt", "size", "contentType", "suffix",
-                "duration", "bitRate", "path", "playCount", "discNumber",
+                "duration", "bitRate", "samplingRate", "bitDepth", "channelCount",
+                "path", "playCount", "discNumber",
                 "created", "albumId", "artistId", "type", "isVideo", "hasVideo", "mediaType"
             ]
             for k in allowed_keys:
@@ -2351,6 +3108,7 @@ async def sub_get_playlist(request: Request, id: str = Query(...)):
     pl_data = {
         "id": str(pl["id"]), "name": str(pl.get("name", "")), "owner": real_owner, "public": False,
         "songCount": int(pl.get("song_count", 0)), "duration": int(pl.get("duration", 0)),
+        "size": total_size,
         "created": time.strftime('%Y-%m-%dT%H:%M:%S.000Z', time.gmtime(pl.get("created", time.time()))),
         "coverArt": cover_id, "allowedUser": True, "isOwner": True, "entry": formatted_tracks
     }
@@ -2364,6 +3122,36 @@ async def sub_get_playlists(request: Request):
     formatted_pls = [format_subsonic_playlist(p, current_user) for p in pls]
     return build_subsonic_response({"playlists": {"playlist": formatted_pls}})
 
+async def _resolve_subsonic_playlist_items(raw_ids: list, request: Request) -> list:
+    raw_sids = [str(sid) for sid in raw_ids if re.sub(r'\D', '', str(sid))]
+    if not raw_sids:
+        return []
+
+    async def _one(raw_sid: str):
+        try:
+            real_sid = re.sub(r'\D', '', raw_sid)
+            if not real_sid:
+                return None
+            if is_video_id(raw_sid):
+                mv_data = await apple_api.get_music_video_detail(real_sid)
+                if mv_data and mv_data.get("attributes"):
+                    rels = mv_data.get("relationships", {})
+                    mv_artist_id = str(rels["artists"]["data"][0].get("id", "")) if rels.get("artists", {}).get("data") else ""
+                    mv_album_id = f"virtual_mv_album_{mv_artist_id}" if mv_artist_id else "video_album_0"
+                    video_obj = map_apple_video(mv_data, album_id=mv_album_id)
+                    video_obj["id"] = raw_sid
+                    return video_obj
+                return None
+            s_data = await apple_api.get_song_detail(real_sid)
+            if s_data and s_data.get("attributes"):
+                return map_apple_song(s_data, request=request)
+        except Exception:
+            return None
+        return None
+
+    results = await asyncio.gather(*(_one(sid) for sid in raw_sids))
+    return [r for r in results if r]
+
 @app.api_route("/rest/updatePlaylist", methods=["GET", "POST"])
 @app.api_route("/rest/updatePlaylist.view", methods=["GET", "POST"])
 async def sub_update_playlist(request: Request, playlistId: str = Query(...)):
@@ -2371,38 +3159,18 @@ async def sub_update_playlist(request: Request, playlistId: str = Query(...)):
     song_ids_to_add = request.query_params.getlist("songIdToAdd")
     song_indexes_to_remove = request.query_params.getlist("songIndexToRemove")
 
-    if name: db.update_playlist_name(playlistId, name)
+    if name:
+        db.update_playlist_name(playlistId, name)
 
     if song_indexes_to_remove:
         indexes = sorted([int(i) for i in song_indexes_to_remove], reverse=True)
-        for idx in indexes: db.remove_track_from_playlist(playlistId, idx)
+        for idx in indexes:
+            db.remove_track_from_playlist(playlistId, idx)
 
     if song_ids_to_add:
-        raw_sids = [str(sid) for sid in song_ids_to_add if re.sub(r'\D', '', str(sid))]
-        if raw_sids:
-            tracks_to_add = []
-            for raw_sid in raw_sids:
-                try:
-                    real_sid = re.sub(r'\D', '', raw_sid)
-                    if not real_sid: continue
-                    if raw_sid.startswith("vido_") or raw_sid.startswith("mv_") or raw_sid.startswith("nmv_"):
-                        mv_data = await apple_api.get_music_video_detail(real_sid)
-                        if mv_data and mv_data.get("attributes"):
-                            rels = mv_data.get("relationships", {})
-                            mv_artist_id = ""
-                            if rels.get("artists", {}).get("data"):
-                                mv_artist_id = str(rels["artists"]["data"][0].get("id", ""))
-                            mv_album_id = f"virtual_mv_album_{mv_artist_id}" if mv_artist_id else "video_album_0"
-                            video_obj = map_apple_video(mv_data, album_id=mv_album_id)
-                            video_obj["id"] = raw_sid
-                            tracks_to_add.append(video_obj)
-                    else:
-                        s_data = await apple_api.get_song_detail(real_sid)
-                        if s_data and s_data.get("attributes"):
-                            tracks_to_add.append(map_apple_song(s_data, request=request))
-                except: pass
-            if tracks_to_add:
-                db.add_tracks_to_playlist(playlistId, tracks_to_add)
+        tracks_to_add = await _resolve_subsonic_playlist_items(song_ids_to_add, request)
+        if tracks_to_add:
+            await run_in_threadpool(db.add_tracks_to_playlist, playlistId, tracks_to_add)
     return build_subsonic_response()
 
 @app.api_route("/rest/createPlaylist", methods=["GET", "POST"])
@@ -2411,40 +3179,21 @@ async def sub_create_playlist(request: Request):
     pl_id = request.query_params.get("playlistId")
     name = request.query_params.get("name")
     song_ids = request.query_params.getlist("songId")
-    current_user = get_current_user(request) 
+    current_user = get_current_user(request)
 
-    if not pl_id and name: pl_id = db.create_playlist(name, owner=current_user)
-    elif pl_id and name: db.update_playlist_name(pl_id, name)
-        
-    if not pl_id: return build_subsonic_response(error={"code": 10, "message": "Playlist ID or name required."})
+    if not pl_id and name:
+        pl_id = db.create_playlist(name, owner=current_user)
+    elif pl_id and name:
+        db.update_playlist_name(pl_id, name)
+
+    if not pl_id:
+        return build_subsonic_response(error={"code": 10, "message": "Playlist ID or name required."})
 
     if song_ids:
-        raw_sids = [str(sid) for sid in song_ids if re.sub(r'\D', '', str(sid))]
-        if raw_sids:
-            tracks_to_add = []
-            for raw_sid in raw_sids:
-                try:
-                    real_sid = re.sub(r'\D', '', raw_sid)
-                    if not real_sid: continue
-                    if raw_sid.startswith("vido_") or raw_sid.startswith("mv_") or raw_sid.startswith("nmv_"):
-                        mv_data = await apple_api.get_music_video_detail(real_sid)
-                        if mv_data and mv_data.get("attributes"):
-                            rels = mv_data.get("relationships", {})
-                            mv_artist_id = ""
-                            if rels.get("artists", {}).get("data"):
-                                mv_artist_id = str(rels["artists"]["data"][0].get("id", ""))
-                            mv_album_id = f"virtual_mv_album_{mv_artist_id}" if mv_artist_id else "video_album_0"
-                            video_obj = map_apple_video(mv_data, album_id=mv_album_id)
-                            video_obj["id"] = raw_sid
-                            tracks_to_add.append(video_obj)
-                    else:
-                        s_data = await apple_api.get_song_detail(real_sid)
-                        if s_data and s_data.get("attributes"):
-                            tracks_to_add.append(map_apple_song(s_data, request=request))
-                except: pass
-            if tracks_to_add:
-                db.add_tracks_to_playlist(pl_id, tracks_to_add)
-            
+        tracks_to_add = await _resolve_subsonic_playlist_items(song_ids, request)
+        if tracks_to_add:
+            await run_in_threadpool(db.add_tracks_to_playlist, pl_id, tracks_to_add)
+
     pl = db.get_playlist(pl_id)
     return build_subsonic_response({"playlist": format_subsonic_playlist(pl, current_user)})
 
@@ -3094,6 +3843,357 @@ async def get_artist_desc_api(request: Request):
             "biography": desc
         }
     })
+
+@app.api_route("/rest/getOpenSubsonicExtensions", methods=["GET", "POST"])
+@app.api_route("/rest/getOpenSubsonicExtensions.view", methods=["GET", "POST"])
+async def get_open_subsonic_extensions(request: Request):
+    return build_subsonic_response({
+        "openSubsonicExtensions": [
+            {"name": "transcodeOffset", "versions": [1]},
+            {"name": "formPost", "versions": [1]},
+            {"name": "songLyrics", "versions": [1]}
+        ]
+    })
+
+@app.api_route("/rest/getTranscodeDecision", methods=["GET", "POST", "HEAD"])
+@app.api_route("/rest/getTranscodeDecision.view", methods=["GET", "POST", "HEAD"])
+async def get_transcode_decision(request: Request):
+    return build_subsonic_response({"transcodeDecision": {"transcode": False}})
+
+@app.api_route("/rest/getVideos", methods=["GET", "POST"])
+@app.api_route("/rest/getVideos.view", methods=["GET", "POST"])
+async def get_videos(request: Request):
+    current_user = get_current_user(request)
+    params = dict(request.query_params)
+    if request.method == "POST":
+        try:
+            ct = request.headers.get("content-type", "")
+            if "application/json" in ct:
+                body = await request.json()
+                if isinstance(body, dict):
+                    params.update({k: str(v) for k, v in body.items() if v is not None})
+            elif "form" in ct:
+                form = await request.form()
+                for k, v in form.items():
+                    params.setdefault(k, str(v))
+        except Exception:
+            pass
+
+    artist_id = str(params.get("artistId") or "").strip()
+    fmt = params.get("f")
+    try:
+        offset = max(int(params.get("offset") or 0), 0)
+    except Exception:
+        offset = 0
+    size_raw = params.get("size")
+    size = None
+    if size_raw is not None and str(size_raw).strip() != "":
+        try:
+            size = max(int(size_raw), 0)
+        except Exception:
+            size = None
+
+    raw_videos = []
+    album_id = "videos"
+    try:
+        if artist_id:
+            real_artist_id = ""
+            if artist_id.startswith("artist_name_"):
+                q_name = artist_id.replace("artist_name_", "")
+                while "%" in q_name:
+                    unquoted = urllib.parse.unquote(q_name)
+                    if unquoted == q_name:
+                        break
+                    q_name = unquoted
+                sr = await apple_api.search(q_name, limit=1, types="artists")
+                if sr.get("artists"):
+                    real_artist_id = str(sr["artists"][0]["id"])
+            else:
+                real_artist_id = re.sub(r'\D', '', artist_id)
+            if real_artist_id:
+                album_id = f"video_album_{real_artist_id}"
+                raw_videos = await apple_api.get_artist_music_videos(real_artist_id)
+        else:
+            raw_videos = await apple_api.get_featured_music_videos(limit=100)
+    except Exception as e:
+        return build_subsonic_response(error={"code": 0, "message": str(e)}, fmt=fmt)
+
+    videos_list = [
+        format_subsonic_video_item(v, album_id=album_id, track_num=idx + 1, current_user=current_user)
+        for idx, v in enumerate(raw_videos)
+    ]
+
+    if size is not None:
+        videos_list = videos_list[offset:offset + size]
+    elif offset > 0:
+        videos_list = videos_list[offset:]
+
+    return build_subsonic_response({"videos": {"video": videos_list}}, fmt=fmt)
+
+@app.api_route("/rest/getVideoInfo", methods=["GET", "POST"])
+@app.api_route("/rest/getVideoInfo.view", methods=["GET", "POST"])
+async def get_video_info(request: Request):
+    id_str = request.query_params.get("id")
+    fmt = request.query_params.get("f")
+    if request.method == "POST" and not id_str:
+        try:
+            ct = request.headers.get("content-type", "")
+            if "application/json" in ct:
+                body = await request.json()
+                id_str = body.get("id")
+                fmt = fmt or body.get("f")
+            elif "form" in ct:
+                form = await request.form()
+                id_str = form.get("id")
+                fmt = fmt or form.get("f")
+        except Exception:
+            pass
+
+    if not id_str:
+        return build_subsonic_response(error={"code": 10, "message": "Required parameter is missing."}, fmt=fmt)
+
+    video_info = {
+        "id": str(id_str),
+        "captions": [],
+        "audioTrack": [
+            {
+                "id": "0",
+                "name": "Original (Stereo)",
+                "languageCode": "und"
+            }
+        ],
+        "conversion": []
+    }
+    return build_subsonic_response({"videoInfo": video_info}, fmt=fmt)
+
+def _parse_hls_limits(request: Request) -> Tuple[int, int, bool]:
+    raw_br = request.query_params.get("bitRate") or request.query_params.get("maxBitRate")
+    try:
+        max_br = int(raw_br) if raw_br and int(raw_br) > 0 else 0
+    except Exception:
+        max_br = 0
+    raw_h = request.query_params.get("maxHeight")
+    try:
+        max_h = int(raw_h) if raw_h and int(raw_h) > 0 else 0
+    except Exception:
+        max_h = 0
+    is_amcfy = is_amcfy_client(request)
+    if max_h <= 0 and is_amcfy:
+        max_h = 1080
+    low_br_param = str(request.query_params.get("lowBr") or "").strip().lower()
+    prefer_lowest = is_amcfy or low_br_param in ("1", "true", "yes")
+    return max_br, max_h, prefer_lowest
+
+def _build_hls_media_m3u8(prep: dict, base_params: dict, kind: str) -> str:
+    segments = prep["playlist"]["segments"]
+    max_dur = max(1, int(max((s["duration"] for s in segments), default=6.0) + 0.999))
+    init_qs = urllib.parse.urlencode({**base_params, "kind": kind, "idx": "init"})
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        f"#EXT-X-TARGETDURATION:{max_dur}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+        "#EXT-X-PLAYLIST-TYPE:VOD",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+        f'#EXT-X-MAP:URI="/rest/hlsSegment.mp4?{init_qs}"'
+    ]
+    for i, seg in enumerate(segments):
+        if seg.get("discontinuity"):
+            lines.append("#EXT-X-DISCONTINUITY")
+        seg_qs = urllib.parse.urlencode({**base_params, "kind": kind, "idx": str(i)})
+        lines.append(f"#EXTINF:{seg['duration']:.6f},")
+        lines.append(f"/rest/hlsSegment.m4s?{seg_qs}")
+    lines.append("#EXT-X-ENDLIST")
+    return "\n".join(lines) + "\n"
+
+@app.api_route("/rest/hls", methods=["GET", "POST", "HEAD"])
+@app.api_route("/rest/hls.m3u8", methods=["GET", "POST", "HEAD"])
+@app.api_route("/rest/hls.view", methods=["GET", "POST", "HEAD"])
+async def get_hls(request: Request):
+    id_str = request.query_params.get("id")
+    if not id_str:
+        return Response(status_code=400)
+    real_id = re.sub(r'\D', '', str(id_str))
+    if not real_id:
+        return Response(status_code=404)
+
+    if request.method == "HEAD":
+        return Response(
+            status_code=200,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Accept-Ranges": "bytes", "Access-Control-Allow-Origin": "*"}
+        )
+
+    max_br, max_h, prefer_lowest = _parse_hls_limits(request)
+
+    try:
+        session = await stream_engine.prepare_mv_session(
+            real_id,
+            max_bitrate=max_br,
+            max_height=max_h,
+            prefer_lowest_bitrate=prefer_lowest
+        )
+    except Exception as e:
+        print(f"❌ [HLS 准备异常] ID={id_str}: {e}")
+        return Response(status_code=503)
+
+    print(
+        f"🎬 [MV HLS] ID={real_id} {session.get('width')}x{session.get('height')} "
+        f"bw={int(session.get('bandwidth', 0) // 1000)}k ({session.get('codecs')}) "
+        f"dur={session.get('duration', 0):.1f}s v_segs={len(session['video']['playlist']['segments'])} "
+        f"a_segs={len(session['audio']['playlist']['segments']) if session.get('audio') else 0} "
+        f"keys={len(session['video']['keys'])}/{len(session['audio']['keys']) if session.get('audio') else 0}"
+    )
+
+    stream_engine.prefetch_mv_hls_segments(session, "video", 0, count=10)
+    if session.get("audio") is not None:
+        stream_engine.prefetch_mv_hls_segments(session, "audio", 0, count=10)
+
+    base_params = {k: v for k, v in request.query_params.items() if k in ("u", "t", "s", "p", "v", "c")}
+    base_params["id"] = str(id_str)
+    if max_br > 0:
+        base_params["maxBitRate"] = str(max_br)
+    if max_h > 0:
+        base_params["maxHeight"] = str(max_h)
+    if prefer_lowest:
+        base_params["lowBr"] = "1"
+
+    if session.get("audio") is None:
+        body = _build_hls_media_m3u8(session["video"], base_params, "video")
+        return Response(
+            content=body,
+            media_type="application/vnd.apple.mpegurl",
+            headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*"}
+        )
+
+    a_qs = urllib.parse.urlencode({**base_params, "kind": "audio"})
+    v_qs = urllib.parse.urlencode({**base_params, "kind": "video"})
+    res_part = f",RESOLUTION={session['width']}x{session['height']}" if session.get("width") and session.get("height") else ""
+    codecs_part = f',CODECS="{session["codecs"]}"' if session.get("codecs") else ""
+    master_lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:7",
+        "#EXT-X-INDEPENDENT-SEGMENTS",
+        f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Original",DEFAULT=YES,AUTOSELECT=YES,URI="/rest/hlsTrack.m3u8?{a_qs}"',
+        f'#EXT-X-STREAM-INF:BANDWIDTH={session.get("bandwidth", 8000000)}{res_part}{codecs_part},AUDIO="aud",CLOSED-CAPTIONS=NONE',
+        f"/rest/hlsTrack.m3u8?{v_qs}"
+    ]
+    return Response(
+        content="\n".join(master_lines) + "\n",
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*"}
+    )
+
+@app.api_route("/rest/hlsTrack", methods=["GET", "HEAD"])
+@app.api_route("/rest/hlsTrack.m3u8", methods=["GET", "HEAD"])
+async def get_hls_track(request: Request):
+    id_str = request.query_params.get("id")
+    kind = str(request.query_params.get("kind") or "video").strip().lower()
+    if not id_str or kind not in ("video", "audio"):
+        return Response(status_code=400)
+    real_id = re.sub(r'\D', '', str(id_str))
+    if not real_id:
+        return Response(status_code=404)
+
+    max_br, max_h, prefer_lowest = _parse_hls_limits(request)
+
+    try:
+        session = await stream_engine.prepare_mv_session(
+            real_id,
+            max_bitrate=max_br,
+            max_height=max_h,
+            prefer_lowest_bitrate=prefer_lowest
+        )
+    except Exception as e:
+        print(f"❌ [HLS 轨道异常] ID={id_str}: {e}")
+        return Response(status_code=503)
+
+    prep = session["video"] if kind == "video" else session.get("audio")
+    if not prep:
+        return Response(status_code=404)
+
+    if request.method == "HEAD":
+        return Response(status_code=200, media_type="application/vnd.apple.mpegurl", headers={"Access-Control-Allow-Origin": "*"})
+
+    base_params = {k: v for k, v in request.query_params.items() if k in ("u", "t", "s", "p", "v", "c")}
+    base_params["id"] = str(id_str)
+    if max_br > 0:
+        base_params["maxBitRate"] = str(max_br)
+    if max_h > 0:
+        base_params["maxHeight"] = str(max_h)
+    if prefer_lowest:
+        base_params["lowBr"] = "1"
+
+    body = _build_hls_media_m3u8(prep, base_params, kind)
+    return Response(
+        content=body,
+        media_type="application/vnd.apple.mpegurl",
+        headers={"Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*"}
+    )
+
+@app.api_route("/rest/hlsSegment", methods=["GET", "HEAD"])
+@app.api_route("/rest/hlsSegment.mp4", methods=["GET", "HEAD"])
+@app.api_route("/rest/hlsSegment.m4s", methods=["GET", "HEAD"])
+async def get_hls_segment(request: Request):
+    id_str = request.query_params.get("id")
+    kind = str(request.query_params.get("kind") or "video").strip().lower()
+    idx_str = str(request.query_params.get("idx") or "").strip()
+    if not id_str or kind not in ("video", "audio") or not idx_str:
+        return Response(status_code=400)
+    real_id = re.sub(r'\D', '', str(id_str))
+    if not real_id:
+        return Response(status_code=404)
+
+    t0 = time.perf_counter()
+    max_br, max_h, prefer_lowest = _parse_hls_limits(request)
+    media_type = "video/mp4" if kind == "video" else "audio/mp4"
+    try:
+        session = await stream_engine.prepare_mv_session(
+            real_id,
+            max_bitrate=max_br,
+            max_height=max_h,
+            prefer_lowest_bitrate=prefer_lowest
+        )
+        prep = session["video"] if kind == "video" else session.get("audio")
+        if not prep:
+            return Response(status_code=404)
+        if idx_str == "init":
+            stream_engine.prefetch_mv_hls_segments(session, kind, 0, count=10)
+            buf = prep["clearInit"]
+        else:
+            seg_idx = int(idx_str)
+            stream_engine.prefetch_mv_hls_segments(session, kind, seg_idx + 1, count=10)
+            buf = await stream_engine.decrypt_mv_hls_segment(session, kind, seg_idx)
+    except Exception as e:
+        print(f"❌ [HLS 分片解密异常] ID={id_str}, kind={kind}, idx={idx_str}: {e}")
+        return Response(status_code=503)
+
+    total_len = len(buf)
+    range_header = request.headers.get("Range")
+    start_byte, end_byte, is_partial, range_ok = _parse_range_header(range_header, total_len)
+    if not range_ok:
+        return Response(status_code=416, headers={"Content-Range": f"bytes */{total_len}"})
+
+    out_buf = buf[start_byte:end_byte + 1] if is_partial else buf
+    headers = {
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(len(out_buf)),
+        "Cache-Control": "public, max-age=300",
+        "Access-Control-Allow-Origin": "*"
+    }
+    if is_partial:
+        headers["Content-Range"] = f"bytes {start_byte}-{end_byte}/{total_len}"
+
+    if idx_str in ("init", "0", "1", "2"):
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        print(
+            f"🔎 [MV HTTP] ID={real_id} {kind}[{idx_str}] range={range_header or 'FULL'} "
+            f"resp={len(out_buf)}/{total_len} {dt_ms:.1f}ms"
+        )
+
+    if request.method == "HEAD":
+        return Response(status_code=206 if is_partial else 200, media_type=media_type, headers=headers)
+    return Response(content=out_buf, status_code=206 if is_partial else 200, media_type=media_type, headers=headers)
 
 @app.api_route("/rest/{path:path}", methods=["GET", "POST"])
 async def catch_all_subsonic_routes(request: Request, path: str):
