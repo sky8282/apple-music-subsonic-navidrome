@@ -21,41 +21,79 @@ from bs4 import BeautifulSoup
 from difflib import SequenceMatcher
 from cachetools import LRUCache, TTLCache
 from typing import Dict, List, Any, Optional
+import mv_stream
 
-try:
-    with open("config.yaml", "r", encoding="utf-8") as f:
-        _conf = yaml.safe_load(f) or {}
-        WRAPPER_HOST = _conf.get("wrapper", {}).get("host", "127.0.0.1")
-        WRAPPER_PORT = _conf.get("wrapper", {}).get("port", 7111)
-        WRAPPER_URL = str(_conf.get("wrapper", {}).get("url", "") or "").strip().rstrip("/")
-        WRAPPER_DEVICE_ID = str(_conf.get("wrapper", {}).get("device_id", "") or "").strip()
-        _stream_conf = _conf.get("stream", {})
-        STREAM_QUALITY = str(_stream_conf.get("quality", "lossless") or "lossless").strip().lower()
-        FALLBACK_QUALITY = _stream_conf.get("fallback_quality", "lossless")
-        STOREFRONT_REGIONS = _stream_conf.get("regions", ["us", "cn", "hk", "jp"])
-        DEFAULT_STOREFRONT = str(_stream_conf.get("storefront") or _conf.get("storefront") or "cn").strip().lower()
-        MUSIC_U = _conf.get("MUSIC_U", "")
-        WORKER_NODES = _conf.get("WORKER_NODES", []) or []
-        SOCKS5_PROXY_ENABLED = bool(_conf.get("SOCKS5_PROXY_ENABLED", False))
-        SOCKS5_PROXY = str(_conf.get("SOCKS5_PROXY", "") or "").strip()
-        LYRICS_LANG = str(_conf.get("LYRICS_LANG", "") or "").strip().lower()
-except Exception:
-    WRAPPER_HOST = "127.0.0.1"
-    WRAPPER_PORT = 7111
-    WRAPPER_URL = ""
-    WRAPPER_DEVICE_ID = ""
-    STREAM_QUALITY = "lossless"
-    FALLBACK_QUALITY = "lossy-stereo"
-    STOREFRONT_REGIONS = ["us", "cn", "hk", "jp"]
-    DEFAULT_STOREFRONT = "cn"
-    MUSIC_U = ""
-    WORKER_NODES = []
-    SOCKS5_PROXY_ENABLED = False
-    SOCKS5_PROXY = ""
-    LYRICS_LANG = ""
+CONFIG_FILE = "config.yaml"
+DEFAULT_CONFIG_YAML = """PORT: 8880
+SOCKS5_PROXY_ENABLED: false
+SOCKS5_PROXY: socks5h://192.168.1.5:6153
+LYRICS_LANG: cn
+MUSIC_U: 
+WORKER_NODES:
+- https://your1.workers.dev
+- https://your2.workers.dev
+- https://your3.workers.dev
+developerToken: 
+wrapper:
+  url: http://127.0.0.1:7001
+  device_id: ""
+stream:
+  quality: atmos
+  fallback_quality: hi-res-lossless
+  cleanup_time: 180
+  storefront: cn
+  regions:
+  - cn
+scrobble:
+  enable: true
+  listenbrainz:
+    enable: true
+    token: 2b4a3203-2eb4-4e1b-8582-164ae943bc76
+  lastfm:
+    enable: true
+    api_key: 1c5b41a159184c5c9b884174cef1a7df
+    api_secret: ab80bcd83d201fa81330918278216859
+    username: ''
+    password: ''
+    session_key: 9egpnAE8xCcdUi_lCU5JlORMNe-QHz6k
+"""
+
+def ensure_config_file(config_path: str = CONFIG_FILE) -> dict:
+    if not os.path.exists(config_path):
+        try:
+            with open(config_path, "w", encoding="utf-8") as f:
+                f.write(DEFAULT_CONFIG_YAML)
+        except Exception as e:
+            print(f"⚠️ 自动生成 {config_path} 失败: {e}")
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            return yaml.safe_load(f) or {}
+    except Exception:
+        return yaml.safe_load(DEFAULT_CONFIG_YAML) or {}
+
+_conf = ensure_config_file()
+_wrapper_conf = _conf.get("wrapper") or {}
+_wrapper_host = str(_wrapper_conf.get("host") or "").strip()
+_wrapper_port = int(_wrapper_conf.get("port") or 7001)
+WRAPPER_URL = str(_wrapper_conf.get("url") or "").strip().rstrip("/")
+if not WRAPPER_URL:
+    if _wrapper_host:
+        WRAPPER_URL = _wrapper_host.rstrip("/") if _wrapper_host.startswith(("http://", "https://")) else f"http://{_wrapper_host}:{_wrapper_port}"
+    else:
+        WRAPPER_URL = "http://127.0.0.1:7001"
+WRAPPER_DEVICE_ID = str(_wrapper_conf.get("device_id") or "").strip()
+_stream_conf = _conf.get("stream") or {}
+STREAM_QUALITY = str(_stream_conf.get("quality") or "atmos").strip().lower()
+FALLBACK_QUALITY = str(_stream_conf.get("fallback_quality") or "hi-res-lossless").strip().lower()
+STOREFRONT_REGIONS = _stream_conf.get("regions") or ["cn"]
+DEFAULT_STOREFRONT = str(_stream_conf.get("storefront") or _conf.get("storefront") or "cn").strip().lower()
+MUSIC_U = str(_conf.get("MUSIC_U") or "").strip()
+WORKER_NODES = _conf.get("WORKER_NODES") or []
+SOCKS5_PROXY_ENABLED = bool(_conf.get("SOCKS5_PROXY_ENABLED", False))
+SOCKS5_PROXY = str(_conf.get("SOCKS5_PROXY") or "").strip()
+LYRICS_LANG = str(_conf.get("LYRICS_LANG") or "").strip().lower()
 
 FIXED_KEY_URI = "skd://itunes.apple.com/P000000000/s1/e1"
-M3U_LOCK = threading.Lock()
 
 class NeteaseAPI:
     NETEASE_UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36 Chrome/120.0.0.0 NeteaseMusicDesktop/3.0.0"
@@ -83,6 +121,15 @@ class NeteaseAPI:
         self.lyric_cache = LRUCache(maxsize=1000)
         self.artist_desc_cache = LRUCache(maxsize=500)
         self.album_desc_cache = LRUCache(maxsize=500)
+        self._http_client: Optional[httpx.AsyncClient] = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                timeout=10.0,
+                limits=httpx.Limits(max_keepalive_connections=20, max_connections=40)
+            )
+        return self._http_client
 
     def _build_headers(self) -> dict:
         return {
@@ -196,72 +243,72 @@ class NeteaseAPI:
         target_artist = self._clean_text(artist)
         search_query = f"{title} {artist}".strip()
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            candidates = await self._search_songs(client, search_query, 20)
-            if not candidates:
-                print(f"[Lyrics DEBUG] Netease 搜索无结果: query='{search_query}'")
-                return ""
+        client = self._get_http_client()
+        candidates = await self._search_songs(client, search_query, 20)
+        if not candidates:
+            print(f"[Lyrics DEBUG] Netease 搜索无结果: query='{search_query}'")
+            return ""
 
-            target_artist_words = target_artist.split()
-            filtered = []
-            for s in candidates:
-                artist_names = " ".join(
-                    str(ar.get("name", "")) for ar in (s.get("ar") or [])
-                ).lower()
-                if target_artist_words and any(w in artist_names for w in target_artist_words):
-                    filtered.append(s)
+        target_artist_words = target_artist.split()
+        filtered = []
+        for s in candidates:
+            artist_names = " ".join(
+                str(ar.get("name", "")) for ar in (s.get("ar") or [])
+            ).lower()
+            if target_artist_words and any(w in artist_names for w in target_artist_words):
+                filtered.append(s)
 
-            if not filtered:
-                filtered = candidates
+        if not filtered:
+            filtered = candidates
 
-            best_song = None
-            best_score = 0.0
-            for s in filtered:
-                s_name = self._clean_text(s.get("name", ""))
-                score = SequenceMatcher(None, target_title, s_name).ratio()
-                if target_title == s_name:
-                    score += 0.5
-                elif target_title in s_name or s_name in target_title:
-                    score += 0.2
-                if score > best_score:
-                    best_score = score
-                    best_song = s
+        best_song = None
+        best_score = 0.0
+        for s in filtered:
+            s_name = self._clean_text(s.get("name", ""))
+            score = SequenceMatcher(None, target_title, s_name).ratio()
+            if target_title == s_name:
+                score += 0.5
+            elif target_title in s_name or s_name in target_title:
+                score += 0.2
+            if score > best_score:
+                best_score = score
+                best_song = s
 
-            if not best_song or best_score < 0.55:
-                print(f"[Lyrics DEBUG] Netease 匹配度过低 ({best_score:.2f}): title='{title}', artist='{artist}'")
-                return ""
+        if not best_song or best_score < 0.55:
+            print(f"[Lyrics DEBUG] Netease 匹配度过低 ({best_score:.2f}): title='{title}', artist='{artist}'")
+            return ""
 
-            best_id = str(best_song.get("id", ""))
-            if not best_id:
-                return ""
-            best_clean_name = self._clean_text(best_song.get("name", ""))
+        best_id = str(best_song.get("id", ""))
+        if not best_id:
+            return ""
+        best_clean_name = self._clean_text(best_song.get("name", ""))
 
-            lyric_data = await self._fetch_raw_lyric(client, best_id)
-            if not lyric_data:
-                print(f"[Lyrics DEBUG] Netease 拉取歌词接口失败: netease_id={best_id}")
-                return ""
+        lyric_data = await self._fetch_raw_lyric(client, best_id)
+        if not lyric_data:
+            print(f"[Lyrics DEBUG] Netease 拉取歌词接口失败: netease_id={best_id}")
+            return ""
 
-            has_tlyric = bool((lyric_data.get("tlyric") or {}).get("lyric", "").strip())
-            if not has_tlyric:
-                for s in candidates[:5]:
-                    s_id = str(s.get("id", ""))
-                    if not s_id or s_id == best_id:
-                        continue
-                    if self._clean_text(s.get("name", "")) == best_clean_name:
-                        temp = await self._fetch_raw_lyric(client, s_id)
-                        if temp and (temp.get("tlyric") or {}).get("lyric", "").strip():
-                            lyric_data = temp
-                            break
+        has_tlyric = bool((lyric_data.get("tlyric") or {}).get("lyric", "").strip())
+        if not has_tlyric:
+            for s in candidates[:5]:
+                s_id = str(s.get("id", ""))
+                if not s_id or s_id == best_id:
+                    continue
+                if self._clean_text(s.get("name", "")) == best_clean_name:
+                    temp = await self._fetch_raw_lyric(client, s_id)
+                    if temp and (temp.get("tlyric") or {}).get("lyric", "").strip():
+                        lyric_data = temp
+                        break
 
-            lrc_text = (lyric_data.get("lrc") or {}).get("lyric", "") or ""
-            tlyric_text = (lyric_data.get("tlyric") or {}).get("lyric", "") or ""
-            final_lrc = self._merge_lrc_and_tlyric(lrc_text, tlyric_text)
-            if final_lrc:
-                self.lyric_cache[cache_key] = final_lrc
-                print(f"[Lyrics DEBUG] 来源: Netease | netease_id={best_id}, title='{title}', artist='{artist}', len={len(final_lrc)}")
-            else:
-                print(f"[Lyrics DEBUG] Netease 返回空歌词: netease_id={best_id}, title='{title}', artist='{artist}'")
-            return final_lrc
+        lrc_text = (lyric_data.get("lrc") or {}).get("lyric", "") or ""
+        tlyric_text = (lyric_data.get("tlyric") or {}).get("lyric", "") or ""
+        final_lrc = self._merge_lrc_and_tlyric(lrc_text, tlyric_text)
+        if final_lrc:
+            self.lyric_cache[cache_key] = final_lrc
+            print(f"[Lyrics DEBUG] 来源: Netease | netease_id={best_id}, title='{title}', artist='{artist}', len={len(final_lrc)}")
+        else:
+            print(f"[Lyrics DEBUG] Netease 返回空歌词: netease_id={best_id}, title='{title}', artist='{artist}'")
+        return final_lrc
 
     async def get_comments(self, title: str, artist: str = "", start: int = 0) -> dict:
         empty_response = {
@@ -286,95 +333,95 @@ class NeteaseAPI:
             search_queries.append(f"{song_name} {primary_singer}")
         search_queries.append(song_name)
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            song_id = ""
-            for query in search_queries:
-                results = await self._search_songs(client, query, 1)
-                if results:
-                    raw_id = results[0].get("id")
-                    if raw_id is not None and not isinstance(raw_id, bool):
-                        sid = str(raw_id)
-                        if sid:
-                            song_id = sid
-                            break
+        client = self._get_http_client()
+        song_id = ""
+        for query in search_queries:
+            results = await self._search_songs(client, query, 1)
+            if results:
+                raw_id = results[0].get("id")
+                if raw_id is not None and not isinstance(raw_id, bool):
+                    sid = str(raw_id)
+                    if sid:
+                        song_id = sid
+                        break
 
-            if not song_id:
-                return empty_response
+        if not song_id:
+            return empty_response
 
-            target_total = 100
-            per_page = 20
-            formatted_body = []
-            seen_ids = set()
-            last_time = 0
-            headers = self._build_headers()
+        target_total = 100
+        per_page = 20
+        formatted_body = []
+        seen_ids = set()
+        last_time = 0
+        headers = self._build_headers()
 
-            current_offset = start
-            while current_offset < start + target_total:
-                url = f"https://music.163.com/api/v1/resource/comments/R_SO_4_{song_id}?limit={per_page}&offset={current_offset}"
-                if last_time > 0:
-                    url += f"&before={last_time}"
+        current_offset = start
+        while current_offset < start + target_total:
+            url = f"https://music.163.com/api/v1/resource/comments/R_SO_4_{song_id}?limit={per_page}&offset={current_offset}"
+            if last_time > 0:
+                url += f"&before={last_time}"
 
-                try:
-                    resp = await client.get(url, headers=headers)
-                    result = resp.json()
-                except Exception:
-                    break
+            try:
+                resp = await client.get(url, headers=headers)
+                result = resp.json()
+            except Exception:
+                break
 
-                if result.get("code") != 200:
-                    break
+            if result.get("code") != 200:
+                break
 
-                if current_offset == start:
-                    hot_comments = result.get("hotComments") or []
-                    for c in hot_comments:
-                        raw_cid = c.get("commentId")
-                        cid = str(raw_cid) if raw_cid is not None and not isinstance(raw_cid, bool) else ""
-                        if cid and cid not in seen_ids:
-                            seen_ids.add(cid)
-                            user = c.get("user") or {}
-                            formatted_body.append({
-                                "nick": user.get("nickname") or "匿名",
-                                "avatarurl": user.get("avatarUrl") or "",
-                                "content": f"🔥 [热评] {c.get('content') or ''}",
-                                "praiseNum": int(c.get("likedCount") or 0),
-                                "createTime": int(c.get("time") or 0) // 1000,
-                                "commentId": cid
-                            })
-
-                comments = result.get("comments") or []
-                norm_count = len(comments)
-                added_this_round = 0
-
-                for c in comments:
+            if current_offset == start:
+                hot_comments = result.get("hotComments") or []
+                for c in hot_comments:
                     raw_cid = c.get("commentId")
                     cid = str(raw_cid) if raw_cid is not None and not isinstance(raw_cid, bool) else ""
                     if cid and cid not in seen_ids:
                         seen_ids.add(cid)
-                        added_this_round += 1
                         user = c.get("user") or {}
                         formatted_body.append({
                             "nick": user.get("nickname") or "匿名",
                             "avatarurl": user.get("avatarUrl") or "",
-                            "content": c.get("content") or "",
+                            "content": f"🔥 [热评] {c.get('content') or ''}",
                             "praiseNum": int(c.get("likedCount") or 0),
                             "createTime": int(c.get("time") or 0) // 1000,
                             "commentId": cid
                         })
 
-                if comments:
-                    last_time = int(comments[-1].get("time") or 0)
+            comments = result.get("comments") or []
+            norm_count = len(comments)
+            added_this_round = 0
 
-                if (added_this_round == 0 and norm_count > 0) or not comments:
-                    break
+            for c in comments:
+                raw_cid = c.get("commentId")
+                cid = str(raw_cid) if raw_cid is not None and not isinstance(raw_cid, bool) else ""
+                if cid and cid not in seen_ids:
+                    seen_ids.add(cid)
+                    added_this_round += 1
+                    user = c.get("user") or {}
+                    formatted_body.append({
+                        "nick": user.get("nickname") or "匿名",
+                        "avatarurl": user.get("avatarUrl") or "",
+                        "content": c.get("content") or "",
+                        "praiseNum": int(c.get("likedCount") or 0),
+                        "createTime": int(c.get("time") or 0) // 1000,
+                        "commentId": cid
+                    })
 
-                current_offset += per_page
-                if current_offset < start + target_total:
-                    await asyncio.sleep(0.3)
+            if comments:
+                last_time = int(comments[-1].get("time") or 0)
 
-            return {
-                "code": 200,
-                "msg": "获取成功",
-                "body": formatted_body
-            }
+            if (added_this_round == 0 and norm_count > 0) or not comments:
+                break
+
+            current_offset += per_page
+            if current_offset < start + target_total:
+                await asyncio.sleep(0.3)
+
+        return {
+            "code": 200,
+            "msg": "获取成功",
+            "body": formatted_body
+        }
 
     async def _search_by_type(self, client: httpx.AsyncClient, keyword: str, search_type: str, limit: int = 15) -> dict:
         form = {
@@ -401,75 +448,75 @@ class NeteaseAPI:
             return self.artist_desc_cache[cache_key]
 
         target_name = self._clean_text(artist_name)
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await self._search_by_type(client, artist_name, "100", 15)
-            candidates = res.get("artists", []) or []
-            if not candidates:
-                return ""
+        client = self._get_http_client()
+        res = await self._search_by_type(client, artist_name, "100", 15)
+        candidates = res.get("artists", []) or []
+        if not candidates:
+            return ""
 
-            best_artist = None
-            best_score = 0.0
-            for ar in candidates:
-                names = [str(ar.get("name") or "")]
-                if ar.get("trans"):
-                    names.append(str(ar.get("trans")))
-                for alias in (ar.get("alias") or []) + (ar.get("transNames") or []):
-                    if alias:
-                        names.append(str(alias))
-                cand_score = 0.0
-                for n in names:
-                    cn = self._clean_text(n)
-                    if not cn:
-                        continue
-                    score = SequenceMatcher(None, target_name, cn).ratio()
-                    if target_name == cn:
-                        score += 0.5
-                    elif target_name in cn or cn in target_name:
-                        score += 0.2
-                    if score > cand_score:
-                        cand_score = score
-                if cand_score > best_score:
-                    best_score = cand_score
-                    best_artist = ar
+        best_artist = None
+        best_score = 0.0
+        for ar in candidates:
+            names = [str(ar.get("name") or "")]
+            if ar.get("trans"):
+                names.append(str(ar.get("trans")))
+            for alias in (ar.get("alias") or []) + (ar.get("transNames") or []):
+                if alias:
+                    names.append(str(alias))
+            cand_score = 0.0
+            for n in names:
+                cn = self._clean_text(n)
+                if not cn:
+                    continue
+                score = SequenceMatcher(None, target_name, cn).ratio()
+                if target_name == cn:
+                    score += 0.5
+                elif target_name in cn or cn in target_name:
+                    score += 0.2
+                if score > cand_score:
+                    cand_score = score
+            if cand_score > best_score:
+                best_score = cand_score
+                best_artist = ar
 
-            if not best_artist or best_score < 0.6:
-                return ""
+        if not best_artist or best_score < 0.6:
+            return ""
 
-            best_id = str(best_artist.get("id", ""))
-            if not best_id:
-                return ""
+        best_id = str(best_artist.get("id", ""))
+        if not best_id:
+            return ""
 
-            final_desc = ""
+        final_desc = ""
+        try:
+            resp = await client.post(self.ARTIST_DESC_URL, headers=self._build_headers(), data={"id": best_id})
+            if resp.status_code == 200:
+                desc_data = resp.json()
+                parts = []
+                brief = str(desc_data.get("briefDesc") or "").strip()
+                if brief:
+                    parts.append(brief)
+                for sec in (desc_data.get("introduction") or []):
+                    ti = str(sec.get("ti") or "").strip()
+                    txt = str(sec.get("txt") or "").strip()
+                    if ti and txt:
+                        parts.append(f"{ti}\n{txt}")
+                    elif txt:
+                        parts.append(txt)
+                final_desc = "\n\n".join(parts).strip()
+        except Exception:
+            pass
+
+        if not final_desc:
             try:
-                resp = await client.post(self.ARTIST_DESC_URL, headers=self._build_headers(), data={"id": best_id})
+                resp = await client.get(self.ARTIST_DETAIL_URL.format(artist_id=best_id), headers=self._build_headers())
                 if resp.status_code == 200:
-                    desc_data = resp.json()
-                    parts = []
-                    brief = str(desc_data.get("briefDesc") or "").strip()
-                    if brief:
-                        parts.append(brief)
-                    for sec in (desc_data.get("introduction") or []):
-                        ti = str(sec.get("ti") or "").strip()
-                        txt = str(sec.get("txt") or "").strip()
-                        if ti and txt:
-                            parts.append(f"{ti}\n{txt}")
-                        elif txt:
-                            parts.append(txt)
-                    final_desc = "\n\n".join(parts).strip()
+                    final_desc = str((resp.json().get("artist") or {}).get("briefDesc") or "").strip()
             except Exception:
                 pass
 
-            if not final_desc:
-                try:
-                    resp = await client.get(self.ARTIST_DETAIL_URL.format(artist_id=best_id), headers=self._build_headers())
-                    if resp.status_code == 200:
-                        final_desc = str((resp.json().get("artist") or {}).get("briefDesc") or "").strip()
-                except Exception:
-                    pass
-
-            if final_desc:
-                self.artist_desc_cache[cache_key] = final_desc
-            return final_desc
+        if final_desc:
+            self.artist_desc_cache[cache_key] = final_desc
+        return final_desc
 
     async def search_and_get_album_desc(self, album_name: str, artist_name: str = "") -> str:
         album_name = re.sub(r'\([TQ]\)\s*', '', str(album_name or "")).strip()
@@ -485,59 +532,59 @@ class NeteaseAPI:
         target_artist = self._clean_text(artist_name)
         query = f"{album_name} {artist_name}".strip()
 
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            res = await self._search_by_type(client, query, "10", 15)
+        client = self._get_http_client()
+        res = await self._search_by_type(client, query, "10", 15)
+        candidates = res.get("albums", []) or []
+        if not candidates and artist_name:
+            res = await self._search_by_type(client, album_name, "10", 15)
             candidates = res.get("albums", []) or []
-            if not candidates and artist_name:
-                res = await self._search_by_type(client, album_name, "10", 15)
-                candidates = res.get("albums", []) or []
-            if not candidates:
-                return ""
+        if not candidates:
+            return ""
 
-            target_artist_words = target_artist.split()
-            filtered = []
-            for al in candidates:
-                ar_names = [str((al.get("artist") or {}).get("name") or "")]
-                for ar in (al.get("artists") or []):
-                    ar_names.append(str(ar.get("name") or ""))
-                joined_ar = " ".join(ar_names).lower()
-                if target_artist_words and any(w in joined_ar for w in target_artist_words):
-                    filtered.append(al)
+        target_artist_words = target_artist.split()
+        filtered = []
+        for al in candidates:
+            ar_names = [str((al.get("artist") or {}).get("name") or "")]
+            for ar in (al.get("artists") or []):
+                ar_names.append(str(ar.get("name") or ""))
+            joined_ar = " ".join(ar_names).lower()
+            if target_artist_words and any(w in joined_ar for w in target_artist_words):
+                filtered.append(al)
 
-            if not filtered:
-                filtered = candidates
+        if not filtered:
+            filtered = candidates
 
-            best_album = None
-            best_score = 0.0
-            for al in filtered:
-                al_name = self._clean_text(al.get("name", ""))
-                score = SequenceMatcher(None, target_album, al_name).ratio()
-                if target_album == al_name:
-                    score += 0.5
-                elif target_album in al_name or al_name in target_album:
-                    score += 0.2
-                if score > best_score:
-                    best_score = score
-                    best_album = al
+        best_album = None
+        best_score = 0.0
+        for al in filtered:
+            al_name = self._clean_text(al.get("name", ""))
+            score = SequenceMatcher(None, target_album, al_name).ratio()
+            if target_album == al_name:
+                score += 0.5
+            elif target_album in al_name or al_name in target_album:
+                score += 0.2
+            if score > best_score:
+                best_score = score
+                best_album = al
 
-            if not best_album or best_score < 0.55:
-                return ""
+        if not best_album or best_score < 0.55:
+            return ""
 
-            best_id = str(best_album.get("id", ""))
-            if not best_id:
-                return ""
+        best_id = str(best_album.get("id", ""))
+        if not best_id:
+            return ""
 
-            final_desc = ""
-            try:
-                resp = await client.get(self.ALBUM_DETAIL_URL.format(album_id=best_id), headers=self._build_headers())
-                if resp.status_code == 200:
-                    final_desc = str((resp.json().get("album") or {}).get("description") or "").strip()
-            except Exception:
-                pass
+        final_desc = ""
+        try:
+            resp = await client.get(self.ALBUM_DETAIL_URL.format(album_id=best_id), headers=self._build_headers())
+            if resp.status_code == 200:
+                final_desc = str((resp.json().get("album") or {}).get("description") or "").strip()
+        except Exception:
+            pass
 
-            if final_desc:
-                self.album_desc_cache[cache_key] = final_desc
-            return final_desc
+        if final_desc:
+            self.album_desc_cache[cache_key] = final_desc
+        return final_desc
 
 class AppleMusicAPI:
     def __init__(self, storefront: str = DEFAULT_STOREFRONT):
@@ -548,7 +595,9 @@ class AppleMusicAPI:
         self.token_expires = 0
         self.active_workers = [
             str(w).strip() for w in WORKER_NODES
-            if str(w).strip() and "your-worker-" not in str(w)
+            if str(w).strip()
+            and "your-worker-" not in str(w)
+            and not re.search(r"https?://your\d+\.workers\.dev", str(w), re.I)
         ]
         self.current_worker_idx = 0
         self.socks5_proxy_enabled = SOCKS5_PROXY_ENABLED
@@ -563,11 +612,16 @@ class AppleMusicAPI:
         self.artist_top_songs_cache = TTLCache(maxsize=256, ttl=1800)
         self.artist_videos_cache = TTLCache(maxsize=256, ttl=1800)
         self.music_video_cache = LRUCache(maxsize=1000)
+        self.featured_videos_cache = TTLCache(maxsize=16, ttl=600)
         self.album_desc_cache = TTLCache(maxsize=500, ttl=3600)
         self.artist_desc_cache = TTLCache(maxsize=500, ttl=3600)
         self.genre_content_cache = TTLCache(maxsize=128, ttl=1800)
         self.genre_songs_cache = TTLCache(maxsize=128, ttl=1800)
+        self.apple_playlist_cache = TTLCache(maxsize=256, ttl=1800)
         self.artist_name_id_cache = LRUCache(maxsize=2000)
+        self.song_detail_cache = TTLCache(maxsize=2048, ttl=1800)
+        self.album_detail_cache = TTLCache(maxsize=1024, ttl=1800)
+        self.mv_rooms_cache_key = f"mv_rooms_v4_{self.storefront}"
         self._genres_mem: Optional[List[dict]] = None
         self._genre_name_to_id: Dict[str, str] = {}
         self._genre_id_to_meta: Dict[str, dict] = {}
@@ -578,6 +632,11 @@ class AppleMusicAPI:
         self._file_cache_mem: Optional[Dict[str, Any]] = None
         self._inflight: Dict[str, asyncio.Task] = {}
         self._http_client: Optional[httpx.AsyncClient] = None
+        self._worker_http_client: Optional[httpx.AsyncClient] = None
+        self._direct_http_client: Optional[httpx.AsyncClient] = None
+        self._media_user_token_cache = ""
+        self._media_user_token_expires = 0.0
+        self._media_user_token_lock = threading.Lock()
         
         self._ensure_valid_token()
 
@@ -589,6 +648,20 @@ class AppleMusicAPI:
                 limits=httpx.Limits(max_keepalive_connections=50, max_connections=100)
             )
         return self._http_client
+
+    def _get_worker_client(self) -> httpx.AsyncClient:
+        if self._worker_http_client is None or self._worker_http_client.is_closed:
+            self._worker_http_client = self._build_worker_client(timeout=20.0)
+        return self._worker_http_client
+
+    def _get_direct_client(self) -> httpx.AsyncClient:
+        if self._direct_http_client is None or self._direct_http_client.is_closed:
+            self._direct_http_client = httpx.AsyncClient(
+                timeout=15.0,
+                verify=False,
+                limits=httpx.Limits(max_keepalive_connections=30, max_connections=60)
+            )
+        return self._direct_http_client
 
     async def _dedupe(self, key: str, coro_factory):
         existing = self._inflight.get(key)
@@ -754,63 +827,40 @@ class AppleMusicAPI:
             return self.token
 
     def _fetch_tokens_from_wrapper(self):
-        def _fetch_http():
-            base = WRAPPER_URL or (WRAPPER_HOST.rstrip("/") if str(WRAPPER_HOST).startswith(("http://", "https://")) else f"http://{WRAPPER_HOST}:{WRAPPER_PORT}")
-            try:
-                resp = requests.get(f"{base}/token", timeout=15.0)
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    if isinstance(payload, dict) and payload.get("code", 0) == 0:
-                        data = payload.get("data", payload)
-                        if isinstance(data, dict):
-                            return data
-            except Exception as e:
-                print(f"⚠️ [TOKEN] 请求 wrapper HTTP /token 失败: {e}")
-            return {}
-
-        if WRAPPER_URL or str(WRAPPER_HOST).startswith(("http://", "https://")):
-            return _fetch_http()
-
-        s = None
         try:
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(60.0)
-            s.connect((WRAPPER_HOST, WRAPPER_PORT))
-            s.sendall(b"ACC:GET / HTTP/1.1\r\nHost: 127.0.0.1:wrapper\r\nConnection: close\r\n\r\n")
-            resp = b""
-            while True:
-                chunk = s.recv(4096)
-                if not chunk:
-                    break
-                resp += chunk
-            if b"\r\n\r\n" in resp:
-                body = resp.split(b"\r\n\r\n", 1)[1]
-                if body.strip():
-                    data = json.loads(body.decode("utf-8", errors="ignore"))
+            resp = requests.get(f"{WRAPPER_URL}/token", timeout=15.0)
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, dict) and payload.get("code", 0) == 0:
+                    data = payload.get("data", payload)
                     if isinstance(data, dict):
                         return data
         except Exception as e:
-            print(f"⚠️ [TOKEN] 请求 wrapper ACC 协议失败: {e}")
-        finally:
-            if s:
-                try:
-                    s.close()
-                except Exception:
-                    pass
-        return _fetch_http()
+            print(f"⚠️ [TOKEN] 请求 wrapper HTTP /token 失败: {e}")
+        return {}
 
-    def _get_media_user_token(self, target_storefront: str = "us"):
-        device_data = self._fetch_tokens_from_wrapper()
-        if isinstance(device_data, dict):
-            token = (
-                device_data.get("music_token")
-                or device_data.get("media_user_token")
-                or device_data.get("media-user-token")
-                or ""
-            )
-            if token:
-                return str(token).strip()
-            print(f"[Lyrics DEBUG] wrapper 未返回 music_token | keys={list(device_data.keys())}")
+    def _get_media_user_token(self, target_storefront: str = "us", force_refresh: bool = False):
+        now = time.time()
+        if not force_refresh and self._media_user_token_cache and now < self._media_user_token_expires:
+            return self._media_user_token_cache
+        with self._media_user_token_lock:
+            now = time.time()
+            if not force_refresh and self._media_user_token_cache and now < self._media_user_token_expires:
+                return self._media_user_token_cache
+            device_data = self._fetch_tokens_from_wrapper()
+            if isinstance(device_data, dict):
+                token = (
+                    device_data.get("music_token")
+                    or device_data.get("media_user_token")
+                    or device_data.get("media-user-token")
+                    or ""
+                )
+                if token:
+                    clean_tok = str(token).strip()
+                    self._media_user_token_cache = clean_tok
+                    self._media_user_token_expires = now + 300.0
+                    return clean_tok
+                print(f"[Lyrics DEBUG] wrapper 未返回 music_token | keys={list(device_data.keys())}")
         return ""
     
     @property
@@ -868,57 +918,72 @@ class AppleMusicAPI:
             "l": "zh-CN"
         }
 
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(url, headers=self.headers, params=params)
-            if resp.status_code != 200:
-                return {"songs": [], "albums": [], "artists": []}
-            
-            data = resp.json().get("results", {})
-            
-            return {
-                "songs": data.get("songs", {}).get("data", []),
-                "albums": data.get("albums", {}).get("data", []),
-                "artists": data.get("artists", {}).get("data", [])
-            }
+        client = self._get_http_client()
+        resp = await client.get(url, headers=self.headers, params=params)
+        if resp.status_code != 200:
+            return {"songs": [], "albums": [], "artists": []}
+        data = resp.json().get("results", {})
+        return {
+            "songs": data.get("songs", {}).get("data", []),
+            "albums": data.get("albums", {}).get("data", []),
+            "artists": data.get("artists", {}).get("data", [])
+        }
 
     async def get_song_detail(self, song_id: str) -> dict:
-        url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/songs/{song_id}?include=artists,albums,composers&extend=artists,composers"
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            resp = await client.get(url, headers=self.headers)
-            if resp.status_code != 200: raise Exception("Song not found")
-            return resp.json().get("data", [{}])[0]
+        cache_key = f"{self.storefront}_{song_id}"
+        cached = self.song_detail_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        async def _fetch():
+            cached_again = self.song_detail_cache.get(cache_key)
+            if cached_again is not None:
+                return cached_again
+            url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/songs/{song_id}?include=artists,albums,composers&extend=artists,composers,extendedAssetUrls"
+            resp = await self._get_http_client().get(url, headers=self.headers, timeout=10.0)
+            if resp.status_code != 200:
+                raise Exception("Song not found")
+            data = resp.json().get("data", [{}])[0]
+            if data:
+                self.song_detail_cache[cache_key] = data
+            return data
+
+        return await self._dedupe(f"song_detail_{cache_key}", _fetch)
 
     async def get_album_detail(self, album_id: str) -> dict:
-        storefronts = [self.storefront]
-        if "us" not in storefronts:
-            storefronts.append("us")
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            for sf in storefronts:
-                url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums/{album_id}?include=artists,tracks,composers&extend=editorialNotes,tracks:composers"
-                resp = await client.get(url, headers=self.headers)
-                if resp.status_code == 200:
-                    data = resp.json().get("data", [])
-                    if data:
-                        return data[0]
-        raise Exception("Album not found")
+        cache_key = f"{self.storefront}_{album_id}"
+        cached = self.album_detail_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        async def _fetch():
+            cached_again = self.album_detail_cache.get(cache_key)
+            if cached_again is not None:
+                return cached_again
+            client = self._get_http_client()
+            url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/albums/{album_id}?include=artists,tracks,composers&extend=editorialNotes,tracks:composers"
+            resp = await client.get(url, headers=self.headers, timeout=10.0)
+            if resp.status_code == 200:
+                data = resp.json().get("data", [])
+                if data:
+                    self.album_detail_cache[cache_key] = data[0]
+                    return data[0]
+            raise Exception("Album not found")
+
+        return await self._dedupe(f"album_detail_{cache_key}", _fetch)
 
     async def get_songs_by_ids(self, song_ids: list) -> list:
-        if not song_ids: return []
+        if not song_ids:
+            return []
         try:
             ids_str = ",".join(song_ids)
-            
             url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/songs?ids={ids_str}&include=artists,albums,composers&extend=artists,composers"
-            
-            async with httpx.AsyncClient() as client:
-                resp = await client.get(url, headers=self.headers, timeout=15.0)
-                if resp.status_code == 200:
-                    return resp.json().get("data", [])
+            resp = await self._get_http_client().get(url, headers=self.headers, timeout=15.0)
+            if resp.status_code == 200:
+                return resp.json().get("data", [])
         except Exception as e:
             print(f"❌ [API] 批量获取曲目元数据失败: {e}")
         return []
-              
-    _artist_detail_cache = {}
-    _artist_detail_lock = asyncio.Lock()
 
     async def get_artist_detail(self, artist_id: str) -> dict:
         cache_key = f"artist_detail_{self.storefront}_{artist_id}"
@@ -1054,34 +1119,43 @@ class AppleMusicAPI:
                 'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8'
             }
             try:
-                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as web_client:
-                    d_resp = await web_client.get(detail_url, headers=web_headers)
-                    if d_resp.status_code == 200:
-                        m_desc = re.search(r'"description":"([^"\\]*(?:\\.[^"\\]*)*)"', d_resp.text)
-                        if m_desc:
-                            try:
-                                clean_desc = json.loads(f'"{m_desc.group(1)}"')
-                                desc = html.unescape(clean_desc)
-                            except Exception:
-                                pass
-                        desc = re.sub(r'<[^>]+>', '', str(desc)).strip()
-                        if self._is_generic_apple_desc(desc):
-                            desc = ""
+                d_resp = await self._get_http_client().get(detail_url, headers=web_headers, timeout=8.0)
+                if d_resp.status_code == 200:
+                    m_desc = re.search(r'"description":"([^"\\]*(?:\\.[^"\\]*)*)"', d_resp.text)
+                    if m_desc:
+                        try:
+                            clean_desc = json.loads(f'"{m_desc.group(1)}"')
+                            desc = html.unescape(clean_desc)
+                        except Exception:
+                            pass
+                    desc = re.sub(r'<[^>]+>', '', str(desc)).strip()
+                    if self._is_generic_apple_desc(desc):
+                        desc = ""
             except Exception:
                 pass
-
         if not desc:
             album_name = attr.get("name", "")
             artist_name = attr.get("artistName", "")
             if album_name:
                 desc = await self.netease.search_and_get_album_desc(album_name, artist_name)
-
         if not desc:
             short_desc = re.sub(r'<[^>]+>', '', str(editorial.get("short") or "")).strip()
             if not self._is_generic_apple_desc(short_desc):
                 desc = short_desc
-
-        if desc and album_id:
+        if not desc and album_id and self.storefront != "us":
+            try:
+                us_url = f"https://amp-api.music.apple.com/v1/catalog/us/albums/{album_id}?extend=editorialNotes"
+                us_resp = await self._get_http_client().get(us_url, headers=self.headers, timeout=8.0)
+                if us_resp.status_code == 200:
+                    us_data = us_resp.json().get("data", [])
+                    if us_data:
+                        us_notes = (us_data[0].get("attributes") or {}).get("editorialNotes") or {}
+                        us_desc = re.sub(r'<[^>]+>', '', str(us_notes.get("standard") or us_notes.get("short") or "")).strip()
+                        if not self._is_generic_apple_desc(us_desc):
+                            desc = us_desc
+            except Exception:
+                pass
+        if album_id:
             self.album_desc_cache[cache_key] = desc
         return desc
 
@@ -1107,49 +1181,49 @@ class AppleMusicAPI:
         seen_ids = {str(album_id)}
         pages_fetched = 0
 
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            while fetch_url and pages_fetched < max_pages:
-                try:
-                    resp = await client.get(fetch_url, headers=self.headers)
-                    if resp.status_code != 200:
-                        break
-                    payload = resp.json()
-                    albums_map = payload.get("resources", {}).get("albums", {}) or {}
-                    data_list = payload.get("data", []) or []
-
-                    for ref in data_list:
-                        aid = str(ref.get("id", ""))
-                        if not aid or aid in seen_ids:
-                            continue
-                        item = albums_map.get(aid) or (ref if ref.get("attributes") else None)
-                        if item and item.get("attributes"):
-                            seen_ids.add(aid)
-                            results.append(item)
-
-                    for aid, item in albums_map.items():
-                        aid_str = str(aid)
-                        if aid_str not in seen_ids and item.get("attributes"):
-                            seen_ids.add(aid_str)
-                            results.append(item)
-
-                    next_href = payload.get("next") or ""
-                    if next_href:
-                        next_full = next_href if next_href.startswith("http") else f"https://amp-api.music.apple.com{next_href}"
-                        parsed = urllib.parse.urlsplit(next_full)
-                        q_dict = dict(urllib.parse.parse_qsl(parsed.query))
-                        q_dict.setdefault("l", l_param)
-                        q_dict["art[url]"] = "f"
-                        q_dict["extend"] = "artistUrl"
-                        q_dict["format[resources]"] = "map"
-                        q_dict["include[songs]"] = "artists,composers"
-                        q_dict["limit"] = "25"
-                        q_dict["platform"] = "web"
-                        fetch_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
-                    else:
-                        fetch_url = ""
-                    pages_fetched += 1
-                except Exception:
+        client = self._get_http_client()
+        while fetch_url and pages_fetched < max_pages:
+            try:
+                resp = await client.get(fetch_url, headers=self.headers)
+                if resp.status_code != 200:
                     break
+                payload = resp.json()
+                albums_map = payload.get("resources", {}).get("albums", {}) or {}
+                data_list = payload.get("data", []) or []
+
+                for ref in data_list:
+                    aid = str(ref.get("id", ""))
+                    if not aid or aid in seen_ids:
+                        continue
+                    item = albums_map.get(aid) or (ref if ref.get("attributes") else None)
+                    if item and item.get("attributes"):
+                        seen_ids.add(aid)
+                        results.append(item)
+
+                for aid, item in albums_map.items():
+                    aid_str = str(aid)
+                    if aid_str not in seen_ids and item.get("attributes"):
+                        seen_ids.add(aid_str)
+                        results.append(item)
+
+                next_href = payload.get("next") or ""
+                if next_href:
+                    next_full = next_href if next_href.startswith("http") else f"https://amp-api.music.apple.com{next_href}"
+                    parsed = urllib.parse.urlsplit(next_full)
+                    q_dict = dict(urllib.parse.parse_qsl(parsed.query))
+                    q_dict.setdefault("l", l_param)
+                    q_dict["art[url]"] = "f"
+                    q_dict["extend"] = "artistUrl"
+                    q_dict["format[resources]"] = "map"
+                    q_dict["include[songs]"] = "artists,composers"
+                    q_dict["limit"] = "25"
+                    q_dict["platform"] = "web"
+                    fetch_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
+                else:
+                    fetch_url = ""
+                pages_fetched += 1
+            except Exception:
+                break
 
         if results:
             self.similar_albums_cache[cache_key] = results
@@ -1175,60 +1249,54 @@ class AppleMusicAPI:
         }
 
         songs = []
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
+        client = self._get_http_client()
+        try:
+            resp = await client.get(editorial_url, headers=self.headers, params=params)
+            if resp.status_code == 200:
+                payload = resp.json()
+                resources = payload.get("resources", {}) or {}
+                shelf_map = resources.get("canvas-shelves-collection", {}) or {}
+                shelf = shelf_map.get(collection_id) or (next(iter(shelf_map.values()), {}) if shelf_map else {})
+                content_refs = shelf.get("relationships", {}).get("contents", {}).get("data", []) or []
+                songs_map = dict(resources.get("songs", {}) or {})
+
+                ordered_ids = [
+                    str(item.get("id")) for item in content_refs
+                    if item.get("type") == "songs" and item.get("id")
+                ]
+                missing_ids = [
+                    sid for sid in ordered_ids
+                    if sid not in songs_map
+                    or not songs_map[sid].get("attributes")
+                    or not songs_map[sid].get("attributes", {}).get("artwork", {}).get("url")
+                    or not songs_map[sid].get("relationships", {}).get("albums", {}).get("data")
+                ]
+                if missing_ids:
+                    for i in range(0, len(missing_ids), 50):
+                        fetched = await self.get_songs_by_ids(missing_ids[i:i + 50])
+                        for s in fetched:
+                            if s.get("id"):
+                                songs_map[str(s["id"])] = s
+
+                for sid in ordered_ids:
+                    s_obj = songs_map.get(sid)
+                    if s_obj and s_obj.get("attributes"):
+                        songs.append(s_obj)
+        except Exception:
+            pass
+
+        if not songs:
             try:
-                resp = await client.get(editorial_url, headers=self.headers, params=params)
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    resources = payload.get("resources", {}) or {}
-                    shelf_map = resources.get("canvas-shelves-collection", {}) or {}
-                    shelf = shelf_map.get(collection_id) or (next(iter(shelf_map.values()), {}) if shelf_map else {})
-                    content_refs = shelf.get("relationships", {}).get("contents", {}).get("data", []) or []
-                    songs_map = dict(resources.get("songs", {}) or {})
-
-                    ordered_ids = [
-                        str(item.get("id")) for item in content_refs
-                        if item.get("type") == "songs" and item.get("id")
-                    ]
-                    missing_ids = [
-                        sid for sid in ordered_ids
-                        if sid not in songs_map
-                        or not songs_map[sid].get("attributes")
-                        or not songs_map[sid].get("attributes", {}).get("artwork", {}).get("url")
-                        or not songs_map[sid].get("relationships", {}).get("albums", {}).get("data")
-                    ]
-                    if missing_ids:
-                        for i in range(0, len(missing_ids), 50):
-                            fetched = await self.get_songs_by_ids(missing_ids[i:i + 50])
-                            for s in fetched:
-                                if s.get("id"):
-                                    songs_map[str(s["id"])] = s
-
-                    for sid in ordered_ids:
-                        s_obj = songs_map.get(sid)
-                        if s_obj and s_obj.get("attributes"):
-                            songs.append(s_obj)
+                fallback_url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/artists/{artist_id}/view/top-songs"
+                fb_resp = await client.get(
+                    fallback_url,
+                    headers=self.headers,
+                    params={"limit": "100", "include": "artists,albums,composers", "l": l_param}
+                )
+                if fb_resp.status_code == 200:
+                    songs = fb_resp.json().get("data", []) or []
             except Exception:
                 pass
-
-            if not songs:
-                fallback_storefronts = [self.storefront]
-                if "us" not in fallback_storefronts:
-                    fallback_storefronts.append("us")
-                for sf in fallback_storefronts:
-                    try:
-                        fallback_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/artists/{artist_id}/view/top-songs"
-                        fb_resp = await client.get(
-                            fallback_url,
-                            headers=self.headers,
-                            params={"limit": "100", "include": "artists,albums,composers", "l": l_param}
-                        )
-                        if fb_resp.status_code == 200:
-                            songs = fb_resp.json().get("data", []) or []
-                            if songs:
-                                break
-                    except Exception:
-                        continue
 
         if songs:
             self.artist_top_songs_cache[cache_key] = songs
@@ -1247,28 +1315,28 @@ class AppleMusicAPI:
         all_tracks = []
         seen_track_ids = set()
 
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True) as client:
-            for i in range(0, len(album_ids), 10):
-                chunk = album_ids[i:i + 10]
-                batch_url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/albums?ids={','.join(chunk)}&include=artists,tracks,composers"
-                try:
-                    resp = await client.get(batch_url, headers=self.headers)
-                    if resp.status_code != 200:
-                        continue
-                    for al in (resp.json().get("data", []) or []):
-                        al_id = str(al.get("id", ""))
-                        tracks = al.get("relationships", {}).get("tracks", {}).get("data", []) or []
-                        for t in tracks:
-                            tid = str(t.get("id", ""))
-                            if not tid or tid in seen_track_ids or t.get("type") != "songs" or not t.get("attributes"):
-                                continue
-                            rels = t.setdefault("relationships", {})
-                            if al_id and not rels.get("albums", {}).get("data"):
-                                rels["albums"] = {"data": [{"id": al_id, "type": "albums"}]}
-                            seen_track_ids.add(tid)
-                            all_tracks.append(t)
-                except Exception:
+        client = self._get_http_client()
+        for i in range(0, len(album_ids), 10):
+            chunk = album_ids[i:i + 10]
+            batch_url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/albums?ids={','.join(chunk)}&include=artists,tracks,composers"
+            try:
+                resp = await client.get(batch_url, headers=self.headers)
+                if resp.status_code != 200:
                     continue
+                for al in (resp.json().get("data", []) or []):
+                    al_id = str(al.get("id", ""))
+                    tracks = al.get("relationships", {}).get("tracks", {}).get("data", []) or []
+                    for t in tracks:
+                        tid = str(t.get("id", ""))
+                        if not tid or tid in seen_track_ids or t.get("type") != "songs" or not t.get("attributes"):
+                            continue
+                        rels = t.setdefault("relationships", {})
+                        if al_id and not rels.get("albums", {}).get("data"):
+                            rels["albums"] = {"data": [{"id": al_id, "type": "albums"}]}
+                        seen_track_ids.add(tid)
+                        all_tracks.append(t)
+            except Exception:
+                continue
 
         if not all_tracks:
             return []
@@ -1303,55 +1371,48 @@ class AppleMusicAPI:
             if cache_key in self.artist_videos_cache:
                 return self.artist_videos_cache[cache_key]
 
-            storefronts = [self.storefront]
-            if "us" not in storefronts:
-                storefronts.append("us")
-
             videos = []
+            seen_ids = set()
+            offset = 0
+            pages_fetched = 0
             got_ok = False
             client = self._get_http_client()
-            for sf in storefronts:
-                sf_videos = []
-                seen_ids = set()
-                offset = 0
-                pages_fetched = 0
-                while pages_fetched < max_pages:
-                    url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/artists/{artist_id}/music-videos"
-                    params = {"limit": 25, "offset": offset}
-                    try:
-                        resp = await client.get(url, headers=self.headers, params=params)
-                        if resp.status_code != 200:
-                            break
-                        got_ok = True
-                        payload = resp.json()
-                        data = payload.get("data", []) or []
-                        if not data:
-                            break
-                        for item in data:
-                            vid = str(item.get("id", ""))
-                            if not vid or vid in seen_ids:
-                                continue
-                            seen_ids.add(vid)
-                            self.music_video_cache[vid] = item
-                            sf_videos.append(item)
-                        next_href = payload.get("next") or ""
-                        if not next_href:
-                            break
-                        m_off = re.search(r'offset=(\d+)', next_href)
-                        if m_off:
-                            next_offset = int(m_off.group(1))
-                            if next_offset <= offset:
-                                break
-                            offset = next_offset
-                        else:
-                            if len(data) < 25:
-                                break
-                            offset += len(data)
-                        pages_fetched += 1
-                    except Exception:
+            while pages_fetched < max_pages:
+                url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/artists/{artist_id}/music-videos"
+                params = {"limit": 25, "offset": offset}
+                try:
+                    resp = await client.get(url, headers=self.headers, params=params)
+                    if resp.status_code != 200:
+                        if resp.status_code == 404:
+                            got_ok = True
                         break
-                if sf_videos:
-                    videos = sf_videos
+                    got_ok = True
+                    payload = resp.json()
+                    data = payload.get("data", []) or []
+                    if not data:
+                        break
+                    for item in data:
+                        vid = str(item.get("id", ""))
+                        if not vid or vid in seen_ids:
+                            continue
+                        seen_ids.add(vid)
+                        self.music_video_cache[vid] = item
+                        videos.append(item)
+                    next_href = payload.get("next") or ""
+                    if not next_href:
+                        break
+                    m_off = re.search(r'offset=(\d+)', next_href)
+                    if m_off:
+                        next_offset = int(m_off.group(1))
+                        if next_offset <= offset:
+                            break
+                        offset = next_offset
+                    else:
+                        if len(data) < 25:
+                            break
+                        offset += len(data)
+                    pages_fetched += 1
+                except Exception:
                     break
 
             videos.sort(key=lambda x: str(x.get("attributes", {}).get("releaseDate") or ""), reverse=True)
@@ -1366,23 +1427,80 @@ class AppleMusicAPI:
         if vid in self.music_video_cache:
             return self.music_video_cache[vid]
 
-        storefronts = [self.storefront]
-        if "us" not in storefronts:
-            storefronts.append("us")
-
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            for sf in storefronts:
-                url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/music-videos/{vid}?include=artists&extend=extendedAssetUrls"
-                try:
-                    resp = await client.get(url, headers=self.headers)
-                    if resp.status_code == 200:
-                        data = resp.json().get("data", [])
-                        if data:
-                            self.music_video_cache[vid] = data[0]
-                            return data[0]
-                except Exception:
-                    continue
+        client = self._get_http_client()
+        url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/music-videos/{vid}?include=artists&extend=extendedAssetUrls"
+        try:
+            resp = await client.get(url, headers=self.headers, timeout=10.0)
+            if resp.status_code == 200:
+                data = resp.json().get("data", [])
+                if data:
+                    self.music_video_cache[vid] = data[0]
+                    return data[0]
+        except Exception:
+            pass
         return {}
+
+    async def get_featured_music_videos(self, limit: int = 100) -> list:
+        cache_key = f"{self.storefront}_featured_mvs"
+        if cache_key in self.featured_videos_cache:
+            return self.featured_videos_cache[cache_key][:limit]
+
+        async def _fetch():
+            if cache_key in self.featured_videos_cache:
+                return self.featured_videos_cache[cache_key]
+
+            client = self._get_http_client()
+            lang = self._lang_param_for(self.storefront).split(",")[0]
+            videos = []
+            seen_ids = set()
+
+            try:
+                chart_url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/charts"
+                resp = await client.get(
+                    chart_url,
+                    headers=self.headers,
+                    params={"types": "music-videos", "limit": "50", "l": lang, "include": "artists"}
+                )
+                if resp.status_code == 200:
+                    charts = resp.json().get("results", {}).get("music-videos", []) or []
+                    for ch in charts:
+                        for item in (ch.get("data") or []):
+                            vid = str(item.get("id", ""))
+                            if vid and vid not in seen_ids and item.get("attributes"):
+                                seen_ids.add(vid)
+                                self.music_video_cache[vid] = item
+                                videos.append(item)
+            except Exception:
+                pass
+
+            if len(videos) < 20:
+                for kw in ("Official", "MV", "Live"):
+                    try:
+                        search_url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/search"
+                        resp = await client.get(
+                            search_url,
+                            headers=self.headers,
+                            params={"term": kw, "types": "music-videos", "limit": "25", "l": lang, "include": "artists"}
+                        )
+                        if resp.status_code == 200:
+                            items = resp.json().get("results", {}).get("music-videos", {}).get("data", []) or []
+                            for item in items:
+                                vid = str(item.get("id", ""))
+                                if vid and vid not in seen_ids and item.get("attributes"):
+                                    seen_ids.add(vid)
+                                    self.music_video_cache[vid] = item
+                                    videos.append(item)
+                    except Exception:
+                        continue
+                    if len(videos) >= limit:
+                        break
+
+            if videos:
+                self.featured_videos_cache[cache_key] = videos
+            return videos
+
+        res = await self._dedupe(f"featured_mvs_{cache_key}", _fetch)
+        return res[:limit]
 
     def _get_worker_url(self) -> str:
         if not self.active_workers:
@@ -1610,7 +1728,8 @@ class AppleMusicAPI:
         lang_param = self._lang_param_for(target_sf)
         my_media_user_token = await asyncio.to_thread(self._get_media_user_token, self.storefront)
         print(f"[Lyrics DEBUG] 开始获取歌词 | song_id={song_id}, target_lang={target_sf}, atmos={use_atmos}, l={lang_param}, storefronts={storefronts}, wrapper_token_len={len(my_media_user_token)}, proxy={self.socks5_proxy if self.socks5_proxy_enabled else 'off'}")
-        print(f"[Lyrics DEBUG] Media-User-Token: {my_media_user_token}")
+        # 打印 Media-User-Token
+        #print(f"[Lyrics DEBUG] Media-User-Token: {my_media_user_token}")
 
         req_headers = dict(self.headers)
         if my_media_user_token and len(my_media_user_token) > 40:
@@ -1618,50 +1737,51 @@ class AppleMusicAPI:
             req_headers["Media-User-Token"] = my_media_user_token
             req_headers["Cookie"] = f"media-user-token={my_media_user_token}"
             
-        async with self._build_worker_client(timeout=10.0) as worker_client, httpx.AsyncClient(timeout=10.0, verify=False) as direct_client:
-            for sf in storefronts:
-                for ltype in lrc_types:
-                    path = f"/catalog/{sf}/songs/{song_id}/{ltype}"
-                    params = {
-                        "l": lang_param,
-                        "extend": "ttmlLocalizations"
-                    }    
-                    
-                    try:
-                        resp, via = await self._lyric_safe_get(worker_client, direct_client, path, req_headers, params)
-                        if resp and resp.status_code == 200:
-                            data = resp.json().get("data", [])
-                            if not data:
-                                print(f"[Lyrics DEBUG] Apple 200 但 data 为空 | sf={sf}, type={ltype}, via={via}")
-                                continue
-                                
-                            attrs = data[0].get("attributes", {})
-                            ttml_val = attrs.get("ttmlLocalizations") or attrs.get("ttml", "")
-                            if isinstance(ttml_val, dict):
-                                ttml = (
-                                    ttml_val.get(target_sf)
-                                    or ttml_val.get("cn")
-                                    or ttml_val.get("en")
-                                    or next(iter(ttml_val.values()), "")
-                                )
-                            else:
-                                ttml = ttml_val if isinstance(ttml_val, str) else ""
-                            if not ttml:
-                                print(f"[Lyrics DEBUG] Apple 200 但 ttml 为空 | sf={sf}, type={ltype}, via={via}")
-                                continue
-                            
-                            offset_sec = self._extract_spatial_lyric_offset(ttml) if use_atmos else 0.0
-                            final_lrc = self._parse_ttml_to_lrc(ttml, target_sf, offset_sec)
-                            if final_lrc:
-                                self.lyric_cache[cache_key] = ("Apple Music", final_lrc)
-                                print(f"[Lyrics DEBUG] 来源: Apple Music | song_id={song_id}, sf={sf}, type={ltype}, lang={target_sf}, atmos={use_atmos}, offset={offset_sec}, via={via}, len={len(final_lrc)}")
-                                return final_lrc
-                            else:
-                                print(f"[Lyrics DEBUG] Apple TTML 解析结果为空 | sf={sf}, type={ltype}, via={via}")
-                            
-                    except Exception as e:
-                        print(f"[Lyrics DEBUG] 处理 Apple 歌词异常 | sf={sf}, type={ltype}, err={e}")
-                        continue
+        worker_client = self._get_worker_client()
+        direct_client = self._get_direct_client()
+        for sf in storefronts:
+            for ltype in lrc_types:
+                path = f"/catalog/{sf}/songs/{song_id}/{ltype}"
+                params = {
+                    "l": lang_param,
+                    "extend": "ttmlLocalizations"
+                }
+
+                try:
+                    resp, via = await self._lyric_safe_get(worker_client, direct_client, path, req_headers, params)
+                    if resp and resp.status_code == 200:
+                        data = resp.json().get("data", [])
+                        if not data:
+                            print(f"[Lyrics DEBUG] Apple 200 但 data 为空 | sf={sf}, type={ltype}, via={via}")
+                            continue
+
+                        attrs = data[0].get("attributes", {})
+                        ttml_val = attrs.get("ttmlLocalizations") or attrs.get("ttml", "")
+                        if isinstance(ttml_val, dict):
+                            ttml = (
+                                ttml_val.get(target_sf)
+                                or ttml_val.get("cn")
+                                or ttml_val.get("en")
+                                or next(iter(ttml_val.values()), "")
+                            )
+                        else:
+                            ttml = ttml_val if isinstance(ttml_val, str) else ""
+                        if not ttml:
+                            print(f"[Lyrics DEBUG] Apple 200 但 ttml 为空 | sf={sf}, type={ltype}, via={via}")
+                            continue
+
+                        offset_sec = self._extract_spatial_lyric_offset(ttml) if use_atmos else 0.0
+                        final_lrc = self._parse_ttml_to_lrc(ttml, target_sf, offset_sec)
+                        if final_lrc:
+                            self.lyric_cache[cache_key] = ("Apple Music", final_lrc)
+                            print(f"[Lyrics DEBUG] 来源: Apple Music | song_id={song_id}, sf={sf}, type={ltype}, lang={target_sf}, atmos={use_atmos}, offset={offset_sec}, via={via}, len={len(final_lrc)}")
+                            return final_lrc
+                        else:
+                            print(f"[Lyrics DEBUG] Apple TTML 解析结果为空 | sf={sf}, type={ltype}, via={via}")
+
+                except Exception as e:
+                    print(f"[Lyrics DEBUG] 处理 Apple 歌词异常 | sf={sf}, type={ltype}, err={e}")
+                    continue
 
         print(f"[Lyrics DEBUG] Apple Music 歌词获取失败 (song_id={song_id})，准备回退网易云兜底")
         if not title:
@@ -3665,8 +3785,6 @@ class AppleMusicAPI:
 
         async def fetch_room(room_id: str):
             storefronts = [self.storefront]
-            if self.storefront != "cn":
-                storefronts.append("cn")
 
             for sf in storefronts:
                 lang = self._lang_param_for(sf).split(",")[0]
@@ -3840,6 +3958,542 @@ class AppleMusicAPI:
             await self._write_file_cache(cache_key, items_out)
 
         return items_out
+
+    @staticmethod
+    def _is_square_artwork(art: Any) -> bool:
+        if not isinstance(art, dict) or not art.get("url"):
+            return False
+        w = int(art.get("width") or 0)
+        h = int(art.get("height") or 0)
+        if w > 0 and h > 0:
+            ratio = w / h
+            return 0.8 <= ratio <= 1.25
+        return False
+
+    def _pick_playlist_artwork(self, attr: dict) -> dict:
+        if not isinstance(attr, dict):
+            return {"url": ""}
+
+        def _finalize(art: dict) -> dict:
+            if not isinstance(art, dict) or not art.get("url"):
+                return {"url": ""}
+            out = dict(art)
+            u = str(out["url"])
+            if not self._is_square_artwork(out) and "{c}" in u:
+                out["url"] = u.replace("{c}", "cc")
+            return out
+
+        ed_video = attr.get("editorialVideo") or {}
+        if isinstance(ed_video, dict):
+            for k in ("motionSquareVideo1x1", "motionDetailSquare", "motionSquareVideo"):
+                v = ed_video.get(k)
+                if isinstance(v, dict):
+                    pf = v.get("previewFrame")
+                    if isinstance(pf, dict) and pf.get("url"):
+                        return _finalize(pf)
+            for v in ed_video.values():
+                if isinstance(v, dict):
+                    pf = v.get("previewFrame")
+                    if self._is_square_artwork(pf):
+                        return _finalize(pf)
+
+        ed_art = attr.get("editorialArtwork") or {}
+        if isinstance(ed_art, dict):
+            for k in ("staticDetailSquare", "subscriptionCover", "originalFlowcaseBrick"):
+                v = ed_art.get(k)
+                if isinstance(v, dict) and v.get("url"):
+                    return _finalize(v)
+            for v in ed_art.values():
+                if self._is_square_artwork(v):
+                    return _finalize(v)
+
+        base_art = attr.get("artwork")
+        if self._is_square_artwork(base_art):
+            return _finalize(base_art)
+
+        if isinstance(ed_video, dict):
+            for k in ("motionDetailTall", "motionTallVideo3x4"):
+                v = ed_video.get(k)
+                if isinstance(v, dict):
+                    pf = v.get("previewFrame")
+                    if isinstance(pf, dict) and pf.get("url"):
+                        return _finalize(pf)
+            for v in ed_video.values():
+                if isinstance(v, dict):
+                    pf = v.get("previewFrame")
+                    if isinstance(pf, dict) and pf.get("url"):
+                        return _finalize(pf)
+
+        if isinstance(ed_art, dict):
+            for k in ("staticDetailTall", "subscriptionHero", "superHeroWide", "storeFlowcase"):
+                v = ed_art.get(k)
+                if isinstance(v, dict) and v.get("url"):
+                    return _finalize(v)
+            for v in ed_art.values():
+                if isinstance(v, dict) and v.get("url"):
+                    w = int(v.get("width") or 0)
+                    h = int(v.get("height") or 0)
+                    if w <= 0 or h <= 0 or (w / h) <= 2.2:
+                        return _finalize(v)
+
+        if isinstance(ed_video, dict):
+            for k in ("motionSquareVideo1x1", "motionDetailSquare", "motionSquareVideo", "motionDetailTall", "motionTallVideo3x4"):
+                v = ed_video.get(k)
+                if isinstance(v, dict) and v.get("video"):
+                    return {"url": str(v["video"]), "isMotionVideo": True}
+            for v in ed_video.values():
+                if isinstance(v, dict) and v.get("video"):
+                    return {"url": str(v["video"]), "isMotionVideo": True}
+
+        if isinstance(base_art, dict) and base_art.get("url"):
+            return dict(base_art)
+        return {"url": ""}
+
+    async def get_mv_room_items(self) -> list:
+        cache_key = self.mv_rooms_cache_key
+
+        cached_data = await self._read_file_cache(cache_key, 43200)
+        if cached_data:
+            return cached_data
+
+        async def _fetch():
+            cached_again = await self._read_file_cache(cache_key, 43200)
+            if cached_again:
+                return cached_again
+            return await self._fetch_mv_room_items_uncached(cache_key)
+
+        return await self._dedupe(cache_key, _fetch)
+
+    async def _fetch_mv_room_items_uncached(self, cache_key: str) -> list:
+        room_specs = [
+            ("6737138654", 0),
+            ("6737138652", 1),
+            ("6737138653", 2),
+            ("6737138990", 3),
+        ]
+        client = self._get_http_client()
+
+        async def fetch_room(room_id: str, priority: int):
+            storefronts = [self.storefront]
+
+            for sf in storefronts:
+                lang = self._lang_param_for(sf).split(",")[0]
+                fetch_url = (
+                    f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/rooms/{room_id}"
+                    f"?art%5Burl%5D=c%2Cf&extend=editorialArtwork%2CeditorialVideo%2Coffers%2CseoDescription%2CseoTitle"
+                    f"&extend%5Balbums%5D=artistUrl&extend%5Bplaylists%5D=editorialArtwork%2CeditorialVideo%2CeditorialNotes"
+                    f"&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CeditorialNotes%2CgenreNames%2CisSingle%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount%2Cupc"
+                    f"&format%5Bresources%5D=map&include%5Balbums%5D=artists%2Ccomposers"
+                    f"&include%5Bmusic-videos%5D=artists"
+                    f"&include%5Bsongs%5D=artists%2Ccomposers&l={lang}"
+                    f"&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums"
+                )
+                playlists_map = {}
+                albums_map = {}
+                videos_map = {}
+                ordered_refs = []
+                seen_refs = set()
+                seen_urls = set()
+                room_title = ""
+                room_desc = ""
+                pages_fetched = 0
+                got_ok = False
+
+                while fetch_url and pages_fetched < 20:
+                    if fetch_url in seen_urls:
+                        break
+                    seen_urls.add(fetch_url)
+                    try:
+                        room_resp = await client.get(fetch_url, headers=self.headers)
+                        if room_resp.status_code != 200:
+                            break
+                        got_ok = True
+                        room_data = room_resp.json()
+                        resources = room_data.get("resources", {}) or {}
+                        for k, v in (resources.get("playlists") or {}).items():
+                            if isinstance(v, dict):
+                                playlists_map[str(k)] = v
+                        for k, v in (resources.get("albums") or {}).items():
+                            if isinstance(v, dict):
+                                albums_map[str(k)] = v
+                        for k, v in (resources.get("music-videos") or {}).items():
+                            if isinstance(v, dict):
+                                videos_map[str(k)] = v
+
+                        contents_rel = {}
+                        if pages_fetched == 0:
+                            rooms_map = resources.get("rooms", {}) or {}
+                            room_obj = rooms_map.get(room_id) or (next(iter(rooms_map.values()), {}) if rooms_map else {})
+                            if isinstance(room_obj, dict):
+                                r_attr = room_obj.get("attributes", {}) or {}
+                                r_notes = r_attr.get("editorialNotes") or r_attr.get("description") or {}
+                                room_title = str(
+                                    r_attr.get("title")
+                                    or r_attr.get("name")
+                                    or (r_notes.get("name") if isinstance(r_notes, dict) else "")
+                                    or r_attr.get("seoTitle")
+                                    or ""
+                                ).strip()
+                                if isinstance(r_notes, dict):
+                                    room_desc = re.sub(r'<[^>]+>', '', str(r_notes.get("standard") or r_notes.get("short") or "")).strip()
+                                contents_rel = room_obj.get("relationships", {}).get("contents", {}) or {}
+                                for ref in (contents_rel.get("data") or []):
+                                    if isinstance(ref, dict) and ref.get("id") and ref.get("type"):
+                                        rk = (str(ref["type"]), str(ref["id"]))
+                                        if rk not in seen_refs:
+                                            seen_refs.add(rk)
+                                            ordered_refs.append(rk)
+
+                        for inc in (room_data.get("included") or []):
+                            if isinstance(inc, dict) and inc.get("id") and inc.get("attributes"):
+                                itype, iid = str(inc.get("type") or ""), str(inc["id"])
+                                if itype == "playlists":
+                                    playlists_map.setdefault(iid, inc)
+                                elif itype == "albums":
+                                    albums_map.setdefault(iid, inc)
+                                elif itype == "music-videos":
+                                    videos_map.setdefault(iid, inc)
+
+                        for ref in (room_data.get("data") or []):
+                            if isinstance(ref, dict) and ref.get("id") and ref.get("type") in ("playlists", "albums", "music-videos"):
+                                rtype, rid = str(ref["type"]), str(ref["id"])
+                                if ref.get("attributes"):
+                                    if rtype == "playlists":
+                                        playlists_map.setdefault(rid, ref)
+                                    elif rtype == "albums":
+                                        albums_map.setdefault(rid, ref)
+                                    elif rtype == "music-videos":
+                                        videos_map.setdefault(rid, ref)
+                                rk = (rtype, rid)
+                                if rk not in seen_refs:
+                                    seen_refs.add(rk)
+                                    ordered_refs.append(rk)
+
+                        next_url = ""
+                        if pages_fetched == 0:
+                            next_url = contents_rel.get("next") or contents_rel.get("links", {}).get("next", "")
+                            if not next_url:
+                                try:
+                                    d0_contents = room_data["data"][0]["relationships"]["contents"]
+                                    next_url = d0_contents.get("next") or d0_contents.get("links", {}).get("next") or d0_contents.get("links", {}).get("related", "")
+                                except (KeyError, IndexError, TypeError):
+                                    pass
+                            if not next_url:
+                                next_url = room_data.get("next") or room_data.get("links", {}).get("next", "")
+                            if not next_url and not ordered_refs and not playlists_map and not albums_map and not videos_map:
+                                next_url = f"/v1/editorial/{sf}/rooms/{room_id}/contents?l={lang}&offset=0"
+                        else:
+                            next_url = room_data.get("next") or room_data.get("links", {}).get("next", "")
+
+                        if next_url:
+                            next_full = next_url if next_url.startswith("http") else f"https://amp-api-edge.music.apple.com{next_url}"
+                            parsed = urllib.parse.urlsplit(next_full)
+                            q_dict = dict(urllib.parse.parse_qsl(parsed.query))
+                            q_dict["l"] = lang
+                            q_dict["art[url]"] = "f"
+                            q_dict["format[resources]"] = "map"
+                            q_dict["platform"] = "web"
+                            q_dict["extend"] = "editorialArtwork,editorialVideo,offers,seoDescription,seoTitle"
+                            q_dict["extend[albums]"] = "artistUrl"
+                            q_dict["extend[playlists]"] = "editorialArtwork,editorialVideo,editorialNotes"
+                            q_dict["include[albums]"] = "artists,composers"
+                            q_dict["include[music-videos]"] = "artists"
+                            fetch_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
+                        else:
+                            fetch_url = ""
+                        pages_fetched += 1
+                    except Exception as e:
+                        print(f"[MV Room抓取中断] room={room_id}: {e}")
+                        break
+
+                if not got_ok:
+                    continue
+
+                for pid in playlists_map.keys():
+                    rk = ("playlists", str(pid))
+                    if rk not in seen_refs:
+                        seen_refs.add(rk)
+                        ordered_refs.append(rk)
+                for aid in albums_map.keys():
+                    rk = ("albums", str(aid))
+                    if rk not in seen_refs:
+                        seen_refs.add(rk)
+                        ordered_refs.append(rk)
+                for vid in videos_map.keys():
+                    rk = ("music-videos", str(vid))
+                    if rk not in seen_refs:
+                        seen_refs.add(rk)
+                        ordered_refs.append(rk)
+
+                if not ordered_refs:
+                    continue
+
+                missing_pls = [
+                    rid for rtype, rid in ordered_refs
+                    if rtype == "playlists" and (
+                        not (playlists_map.get(rid) or {}).get("attributes")
+                        or not self._is_square_artwork(self._pick_playlist_artwork((playlists_map.get(rid) or {}).get("attributes") or {}))
+                    )
+                ]
+                async def _fetch_chunk(url: str):
+                    try:
+                        r = await client.get(url, headers=self.headers)
+                        if r.status_code == 200:
+                            return r.json().get("data") or []
+                    except Exception:
+                        pass
+                    return []
+
+                missing_als = [rid for rtype, rid in ordered_refs if rtype == "albums" and not (albums_map.get(rid) or {}).get("attributes")]
+                missing_mvs = [rid for rtype, rid in ordered_refs if rtype == "music-videos" and not (videos_map.get(rid) or {}).get("attributes")]
+
+                pl_tasks = [
+                    _fetch_chunk(
+                        f"https://amp-api.music.apple.com/v1/catalog/{sf}/playlists"
+                        f"?ids={','.join(missing_pls[i:i + 25])}&l={lang}&art%5Burl%5D=f&platform=web"
+                        f"&extend=editorialArtwork,editorialVideo,editorialNotes"
+                    )
+                    for i in range(0, len(missing_pls), 25)
+                ]
+                al_tasks = [
+                    _fetch_chunk(
+                        f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={','.join(missing_als[i:i + 50])}&include=artists,composers&extend=editorialNotes&l={lang}"
+                    )
+                    for i in range(0, len(missing_als), 50)
+                ]
+                mv_tasks = [
+                    _fetch_chunk(
+                        f"https://amp-api.music.apple.com/v1/catalog/{sf}/music-videos?ids={','.join(missing_mvs[i:i + 50])}&include=artists&l={lang}"
+                    )
+                    for i in range(0, len(missing_mvs), 50)
+                ]
+                all_chunks = await asyncio.gather(*(pl_tasks + al_tasks + mv_tasks))
+                p_end = len(pl_tasks)
+                a_end = p_end + len(al_tasks)
+
+                for data_list in all_chunks[:p_end]:
+                    for pl in data_list:
+                        pid = str(pl.get("id") or "")
+                        if pid and pl.get("attributes"):
+                            existing = playlists_map.get(pid)
+                            if isinstance(existing, dict) and isinstance(existing.get("attributes"), dict):
+                                merged_attr = dict(existing["attributes"])
+                                merged_attr.update(pl["attributes"])
+                                playlists_map[pid] = {**existing, "attributes": merged_attr}
+                            else:
+                                playlists_map[pid] = pl
+
+                for data_list in all_chunks[p_end:a_end]:
+                    for al in data_list:
+                        if al.get("id") and al.get("attributes"):
+                            albums_map[str(al["id"])] = al
+
+                for data_list in all_chunks[a_end:]:
+                    for mv in data_list:
+                        if mv.get("id") and mv.get("attributes"):
+                            videos_map[str(mv["id"])] = mv
+
+                room_entries = []
+                room_videos = []
+                for rtype, rid in ordered_refs:
+                    if rtype == "playlists":
+                        pl = playlists_map.get(rid)
+                        if not pl or not pl.get("attributes"):
+                            continue
+                        attr = pl["attributes"]
+                        artwork = self._pick_playlist_artwork(attr)
+                        notes = attr.get("editorialNotes") or attr.get("description") or {}
+                        if not isinstance(notes, dict):
+                            notes = {"standard": str(notes)}
+                        rel_date = str(attr.get("lastModifiedDate") or "2026-01-01")[:10]
+                        room_entries.append({
+                            "id": f"apple_pl_{rid}",
+                            "type": "mv_playlist",
+                            "playlistId": rid,
+                            "roomId": room_id,
+                            "roomPriority": priority,
+                            "attributes": {
+                                "name": str(attr.get("name") or notes.get("name") or rid).strip(),
+                                "artistName": str(attr.get("curatorName") or "Apple Music").strip(),
+                                "artwork": artwork,
+                                "releaseDate": rel_date,
+                                "trackCount": int(attr.get("trackCount") or 1),
+                                "editorialNotes": {
+                                    "short": re.sub(r'<[^>]+>', '', str(notes.get("short") or "")).strip(),
+                                    "standard": re.sub(r'<[^>]+>', '', str(notes.get("standard") or notes.get("short") or "")).strip()
+                                },
+                                "genreNames": ["Video"],
+                                "url": str(attr.get("url") or "")
+                            }
+                        })
+                    elif rtype == "albums":
+                        al = albums_map.get(rid)
+                        if not al or not al.get("attributes"):
+                            continue
+                        attr = dict(al["attributes"])
+                        artwork = attr.get("artwork")
+                        if not artwork or not isinstance(artwork, dict) or not artwork.get("url"):
+                            ed_art = attr.get("editorialArtwork") or {}
+                            artwork = next((v for v in ed_art.values() if isinstance(v, dict) and v.get("url")), {"url": ""})
+                        attr["artwork"] = artwork
+                        slim_al = {
+                            "id": str(rid),
+                            "type": "albums",
+                            "roomId": room_id,
+                            "roomPriority": priority,
+                            "attributes": attr
+                        }
+                        if (al.get("relationships") or {}).get("artists"):
+                            slim_al["relationships"] = {"artists": al["relationships"]["artists"]}
+                        room_entries.append(slim_al)
+                    elif rtype == "music-videos":
+                        mv = videos_map.get(rid)
+                        if mv and mv.get("attributes"):
+                            self.music_video_cache[rid] = mv
+                            room_videos.append(mv)
+
+                if room_videos:
+                    first_art = {"url": ""}
+                    for v in room_videos:
+                        va = (v.get("attributes") or {}).get("artwork")
+                        if isinstance(va, dict) and va.get("url"):
+                            first_art = va
+                            break
+                    latest_date = max(
+                        (str((v.get("attributes") or {}).get("releaseDate") or "")[:10] for v in room_videos),
+                        default="2026-01-01"
+                    ) or "2026-01-01"
+                    room_entries.append({
+                        "id": f"virtual_mv_room_{room_id}",
+                        "type": "mv_room_videos",
+                        "roomId": room_id,
+                        "roomPriority": priority,
+                        "attributes": {
+                            "name": room_title or "★ Videos ★",
+                            "artistName": "MV视频",
+                            "artwork": first_art,
+                            "releaseDate": latest_date,
+                            "trackCount": len(room_videos),
+                            "editorialNotes": {"standard": room_desc or f"Apple Music MV视频 ({len(room_videos)})"},
+                            "genreNames": ["Video"]
+                        },
+                        "videos": room_videos
+                    })
+
+                return priority, room_entries
+
+            return priority, []
+
+        room_results = await asyncio.gather(*(fetch_room(rid, prio) for rid, prio in room_specs), return_exceptions=True)
+
+        valid_groups = [r for r in room_results if isinstance(r, tuple)]
+        valid_groups.sort(key=lambda x: x[0])
+
+        items_out = []
+        seen_ids = set()
+        for _, entries in valid_groups:
+            for item in entries:
+                iid = str(item.get("id") or "")
+                if not iid or iid in seen_ids:
+                    continue
+                seen_ids.add(iid)
+                items_out.append(item)
+
+        if items_out:
+            await self._write_file_cache(cache_key, items_out)
+        return items_out
+
+    async def get_mv_room_videos(self, room_id: str) -> dict:
+        target_id = f"virtual_mv_room_{room_id}"
+        items = await self.get_mv_room_items()
+        for item in items:
+            if str(item.get("id")) == target_id:
+                for mv in (item.get("videos") or []):
+                    vid = str(mv.get("id") or "")
+                    if vid:
+                        self.music_video_cache[vid] = mv
+                return item
+        return {}
+
+    async def get_apple_playlist_detail(self, playlist_id: str) -> dict:
+        pid = str(playlist_id or "").strip()
+        if not pid:
+            return {}
+        cache_key = f"{self.storefront}_{pid}"
+        if cache_key in self.apple_playlist_cache:
+            return self.apple_playlist_cache[cache_key]
+
+        async def _fetch():
+            if cache_key in self.apple_playlist_cache:
+                return self.apple_playlist_cache[cache_key]
+
+            storefronts = [self.storefront]
+
+            client = self._get_http_client()
+            for sf in storefronts:
+                lang = self._lang_param_for(sf).split(",")[0]
+                url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/playlists/{pid}"
+                params = {
+                    "include": "tracks",
+                    "include[songs]": "artists,albums,composers",
+                    "include[music-videos]": "artists",
+                    "extend": "editorialNotes,editorialArtwork,editorialVideo",
+                    "art[url]": "f",
+                    "platform": "web",
+                    "l": lang
+                }
+                try:
+                    resp = await client.get(url, headers=self.headers, params=params)
+                    if resp.status_code != 200:
+                        continue
+                    data = resp.json().get("data") or []
+                    if not data:
+                        continue
+                    pl_obj = data[0]
+                    tracks_rel = (pl_obj.get("relationships") or {}).get("tracks") or {}
+                    tracks = list(tracks_rel.get("data") or [])
+                    next_href = tracks_rel.get("next") or ""
+                    pages = 0
+                    while next_href and pages < 10:
+                        nxt_full = next_href if next_href.startswith("http") else f"https://amp-api.music.apple.com{next_href}"
+                        parsed = urllib.parse.urlsplit(nxt_full)
+                        q_dict = dict(urllib.parse.parse_qsl(parsed.query))
+                        q_dict["l"] = lang
+                        q_dict["include[songs]"] = "artists,albums,composers"
+                        q_dict["include[music-videos]"] = "artists"
+                        nxt_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
+                        tr_resp = await client.get(nxt_url, headers=self.headers)
+                        if tr_resp.status_code != 200:
+                            break
+                        tr_payload = tr_resp.json()
+                        tr_data = tr_payload.get("data") or []
+                        if not tr_data:
+                            break
+                        tracks.extend(tr_data)
+                        next_href = tr_payload.get("next") or ""
+                        pages += 1
+
+                    for t in tracks:
+                        if t.get("type") == "music-videos" and t.get("id") and t.get("attributes"):
+                            self.music_video_cache[str(t["id"])] = t
+
+                    pl_attr = dict(pl_obj.get("attributes") or {})
+                    picked_art = self._pick_playlist_artwork(pl_attr)
+                    if picked_art.get("url"):
+                        pl_attr["artwork"] = picked_art
+                    result = {
+                        "id": pid,
+                        "attributes": pl_attr,
+                        "tracks": tracks
+                    }
+                    self.apple_playlist_cache[cache_key] = result
+                    return result
+                except Exception as e:
+                    print(f"⚠️ [Apple Playlist] 获取歌单 {pid} 失败 (sf={sf}): {e}")
+                    continue
+            return {}
+
+        return await self._dedupe(f"apple_pl_{cache_key}", _fetch)
 
     def _index_genres(self, genres_list: List[dict]):
         name_map = {}
@@ -4802,7 +5456,75 @@ def _patch_init_mp4(raw_init: bytes) -> bytes:
     return bytes(data)
 
 
-def _decrypt_fmp4_cbcs(raw_seg: bytes, key: bytes, iv: bytes) -> bytes:
+def _extract_tenc_info(raw_init: bytes) -> dict:
+    info = {"crypt_blocks": 0, "skip_blocks": 0, "constant_iv": None}
+    mv = memoryview(raw_init)
+
+    def _walk(start: int, end: int):
+        for btype, _, cstart, bend in _iter_mp4_boxes(mv, start, end):
+            if btype == b"stsd" and cstart + 8 <= bend:
+                for ebtype, _, ecstart, ebend in _iter_mp4_boxes(mv, cstart + 8, bend):
+                    if ebtype in (b"enca", b"encv"):
+                        if ebtype == b"encv":
+                            child_off = 78
+                        else:
+                            child_off = 28
+                            if ecstart + 10 <= ebend:
+                                ver = struct.unpack_from(">H", mv, ecstart + 8)[0]
+                                if ver == 1:
+                                    child_off = 44
+                                elif ver == 2:
+                                    child_off = 64
+                        _walk(ecstart + child_off, ebend)
+            elif btype == b"tenc" and cstart + 24 <= bend:
+                version = mv[cstart]
+                if version >= 1:
+                    pattern = mv[cstart + 5]
+                    info["crypt_blocks"] = (pattern >> 4) & 0x0F
+                    info["skip_blocks"] = pattern & 0x0F
+                per_sample_iv_size = mv[cstart + 7]
+                if per_sample_iv_size == 0 and cstart + 25 <= bend:
+                    const_iv_size = mv[cstart + 24]
+                    if const_iv_size == 16 and cstart + 41 <= bend:
+                        info["constant_iv"] = bytes(mv[cstart + 25:cstart + 41])
+                    elif const_iv_size == 8 and cstart + 33 <= bend:
+                        info["constant_iv"] = bytes(mv[cstart + 25:cstart + 33]) + b"\x00" * 8
+                return
+            elif btype in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"sinf", b"schi"):
+                _walk(cstart, bend)
+
+    _walk(0, len(raw_init))
+    mv.release()
+    return info
+
+
+def _aes_cbc_decrypt_pattern(key: bytes, iv: bytes, data: bytes, crypt_blocks: int, skip_blocks: int) -> bytes:
+    n = len(data)
+    if n < 16:
+        return data
+    if crypt_blocks <= 0 or skip_blocks <= 0:
+        blk = (n // 16) * 16
+        if blk == n:
+            return _aes_cbc_decrypt(key, iv, data)
+        return _aes_cbc_decrypt(key, iv, data[:blk]) + data[blk:]
+
+    out = bytearray(data)
+    crypt_len = crypt_blocks * 16
+    skip_len = skip_blocks * 16
+    cur_iv = iv
+    pos = 0
+    while pos + 16 <= n:
+        avail = ((n - pos) // 16) * 16
+        chunk_len = min(crypt_len, avail)
+        enc_slice = data[pos:pos + chunk_len]
+        out[pos:pos + chunk_len] = _aes_cbc_decrypt(key, cur_iv, enc_slice)
+        cur_iv = enc_slice[-16:]
+        pos += chunk_len + skip_len
+    return bytes(out)
+
+
+def _decrypt_fmp4_cbcs(raw_seg: bytes, key: bytes, iv: bytes, crypt_blocks: int = 0, skip_blocks: int = 0, default_constant_iv: Optional[bytes] = None) -> bytes:
+    effective_iv = iv if (iv and len(iv) == 16) else (default_constant_iv or bytes(16))
     data = bytearray(raw_seg)
     mv = memoryview(data)
     pending_trafs = []
@@ -4858,12 +5580,12 @@ def _decrypt_fmp4_cbcs(raw_seg: bytes, key: bytes, iv: bytes) -> bytes:
                             sizes.append(sz)
                         truns.append((data_offset, sizes))
                     elif ttype == b"senc":
-                        senc_entries = _parse_senc_box(mv, tcstart, tbend, iv)
+                        senc_entries = _parse_senc_box(mv, tcstart, tbend, effective_iv)
                         enc_box_starts.append(tbstart)
                     elif ttype in (b"saiz", b"saio"):
                         enc_box_starts.append(tbstart)
                     elif ttype == b"uuid" and tcstart + 16 <= tbend and bytes(mv[tcstart:tcstart + 4]) == b"\xa2\x39\x4f\x52":
-                        senc_entries = _parse_senc_box(mv, tcstart + 16, tbend, iv)
+                        senc_entries = _parse_senc_box(mv, tcstart + 16, tbend, effective_iv)
                         enc_box_starts.append(tbstart)
                 for eb_start in enc_box_starts:
                     mv[eb_start + 4:eb_start + 8] = b"free"
@@ -4886,19 +5608,17 @@ def _decrypt_fmp4_cbcs(raw_seg: bytes, key: bytes, iv: bytes) -> bytes:
                         if senc_entries is not None and senc_idx < len(senc_entries):
                             s_iv, subs = senc_entries[senc_idx]
                         else:
-                            s_iv, subs = iv, None
+                            s_iv, subs = effective_iv, None
                         if subs:
                             sp = pos
                             for clear_len, enc_len in subs:
                                 sp += clear_len
-                                blk = (enc_len // 16) * 16
-                                if blk > 0 and sp + blk <= pos + sz:
-                                    mv[sp:sp + blk] = _aes_cbc_decrypt(key, s_iv, bytes(mv[sp:sp + blk]))
+                                if enc_len >= 16 and sp + enc_len <= pos + sz:
+                                    mv[sp:sp + enc_len] = _aes_cbc_decrypt_pattern(key, s_iv, bytes(mv[sp:sp + enc_len]), crypt_blocks, skip_blocks)
                                 sp += enc_len
                         else:
-                            blk = (sz // 16) * 16
-                            if blk > 0:
-                                mv[pos:pos + blk] = _aes_cbc_decrypt(key, s_iv, bytes(mv[pos:pos + blk]))
+                            if sz >= 16:
+                                mv[pos:pos + sz] = _aes_cbc_decrypt_pattern(key, s_iv, bytes(mv[pos:pos + sz]), crypt_blocks, skip_blocks)
                         pos += sz
                         senc_idx += 1
                     cursor = pos
@@ -4913,7 +5633,22 @@ class AppleStreamEngine:
         self.track_cache = TTLCache(maxsize=256, ttl=600)
         self.template_cache = TTLCache(maxsize=512, ttl=1800)
         self.init_cache = LRUCache(maxsize=256)
+        self.init_tenc_cache = LRUCache(maxsize=256)
         self.mv_meta_cache = TTLCache(maxsize=128, ttl=600)
+        self.mv_track_cache = TTLCache(maxsize=128, ttl=600)
+        self.mv_session_cache = TTLCache(maxsize=64, ttl=600)
+        self.mv_key_cache = TTLCache(maxsize=512, ttl=1800)
+        self.mv_seg_cache = TTLCache(maxsize=256, ttl=300)
+        self._mv_session_inflight: Dict[str, asyncio.Task] = {}
+        self._mv_seg_inflight: Dict[str, asyncio.Task] = {}
+        self._mv_prefetch_sem = asyncio.Semaphore(10)
+        self._mv_http_client: Optional[httpx.AsyncClient] = None
+        self.audio_seg_cache = TTLCache(maxsize=160, ttl=180)
+        self._audio_seg_inflight: Dict[str, asyncio.Task] = {}
+        self._audio_prefetch_sem = asyncio.Semaphore(8)
+        self._audio_http_client: Optional[httpx.AsyncClient] = None
+        self.audio_metrics_cache = LRUCache(maxsize=4096)
+        self.mv_metrics_cache = LRUCache(maxsize=2048)
         self.key_db_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fairplay_keys.db")
         self.key_db_lock = threading.Lock()
         self.key_fetch_lock = threading.Lock()
@@ -4929,48 +5664,42 @@ class AppleStreamEngine:
 
     def _init_key_db(self):
         with self.key_db_lock:
-            conn = sqlite3.connect(self.key_db_path)
-            try:
-                conn.execute("PRAGMA journal_mode=WAL")
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS fairplay_keys ("
-                    "key_uri TEXT PRIMARY KEY, "
-                    "adam_id TEXT, "
-                    "key_hex TEXT NOT NULL, "
-                    "iv_hex TEXT NOT NULL, "
-                    "device_id TEXT, "
-                    "updated_at REAL NOT NULL)"
-                )
-                conn.commit()
-            finally:
-                conn.close()
+            self._key_db_conn = sqlite3.connect(self.key_db_path, check_same_thread=False)
+            self._key_db_conn.execute("PRAGMA journal_mode=WAL")
+            self._key_db_conn.execute("PRAGMA synchronous=NORMAL")
+            self._key_db_conn.execute(
+                "CREATE TABLE IF NOT EXISTS fairplay_keys ("
+                "key_uri TEXT PRIMARY KEY, "
+                "adam_id TEXT, "
+                "key_hex TEXT NOT NULL, "
+                "iv_hex TEXT NOT NULL, "
+                "device_id TEXT, "
+                "updated_at REAL NOT NULL)"
+            )
+            self._key_db_conn.commit()
 
     def _load_aes_key_from_db(self, key_uri: str):
         with self.key_db_lock:
-            conn = sqlite3.connect(self.key_db_path)
-            try:
-                row = conn.execute(
-                    "SELECT key_hex, iv_hex FROM fairplay_keys WHERE key_uri = ?",
-                    (key_uri,)
-                ).fetchone()
-                if row and row[0] and row[1]:
-                    return bytes.fromhex(row[0]), bytes.fromhex(row[1])
-            finally:
-                conn.close()
+            row = self._key_db_conn.execute(
+                "SELECT key_hex, iv_hex FROM fairplay_keys WHERE key_uri = ?",
+                (key_uri,)
+            ).fetchone()
+            if row and row[0]:
+                return bytes.fromhex(row[0]), (bytes.fromhex(row[1]) if row[1] else b"")
         return None
 
     def _save_aes_key_to_db(self, adam_id: str, key_uri: str, key_bytes: bytes, iv_bytes: bytes, device_id: str = ""):
         with self.key_db_lock:
-            conn = sqlite3.connect(self.key_db_path)
             try:
-                conn.execute(
+                self._key_db_conn.execute(
                     "INSERT OR REPLACE INTO fairplay_keys (key_uri, adam_id, key_hex, iv_hex, device_id, updated_at) "
                     "VALUES (?, ?, ?, ?, ?, ?)",
-                    (key_uri, str(adam_id), key_bytes.hex(), iv_bytes.hex(), str(device_id), time.time())
+                    (key_uri, str(adam_id), key_bytes.hex(), (iv_bytes.hex() if iv_bytes else ""), str(device_id), time.time())
                 )
-                conn.commit()
-            finally:
-                conn.close()
+                self._key_db_conn.commit()
+                print(f"💾 [KEY DB] 已写入 fairplay_keys.db | adam_id={adam_id}, source={device_id or 'fairplay'}, uri={key_uri[:64]}")
+            except Exception as e:
+                print(f"⚠️ [KEY DB] 写入 fairplay_keys.db 失败 (adam_id={adam_id}): {e}")
 
     def _get_or_derive_key1(self, device_id: str) -> bytes:
         did = str(device_id or WRAPPER_DEVICE_ID or "").strip()
@@ -5003,7 +5732,113 @@ class AppleStreamEngine:
             return bytes(res["key"]), bytes(res["iv"])
         return bytes(res[0]), bytes(res[1])
 
-    def get_aes_key(self, adam_id: str, skd_uri: str, force_refresh: bool = False):
+    @staticmethod
+    def _decode_16bytes(val):
+        if not val:
+            return None
+        if isinstance(val, (bytes, bytearray)):
+            return bytes(val) if len(val) == 16 else None
+        s = str(val).strip()
+        if s.lower().startswith("0x"):
+            s = s[2:]
+        if re.fullmatch(r"[0-9a-fA-F]{32}", s):
+            return bytes.fromhex(s)
+        try:
+            padded = s + "=" * ((4 - len(s) % 4) % 4)
+            b = base64.b64decode(padded)
+            if len(b) == 16:
+                return b
+        except Exception:
+            pass
+        return None
+
+    def _parse_key_payload(self, raw_text: str, adam_id: str, fallback_iv: Optional[bytes] = None):
+        if not raw_text:
+            return None, ""
+        text = str(raw_text).strip()
+        try:
+            payload = json.loads(text)
+        except Exception:
+            direct_key = self._decode_16bytes(text)
+            if direct_key and fallback_iv and len(fallback_iv) == 16:
+                return (direct_key, fallback_iv), ""
+            return None, ""
+
+        if not isinstance(payload, dict):
+            return None, ""
+
+        nested = payload.get("data")
+        sources = [payload]
+        if isinstance(nested, dict):
+            sources.insert(0, nested)
+
+        device_id = ""
+        for src in sources:
+            did = str(
+                src.get("device_id")
+                or src.get("deviceId")
+                or src.get("deviceID")
+                or src.get("guid")
+                or ""
+            ).strip()
+            if did:
+                device_id = did
+                break
+        if not device_id:
+            device_id = WRAPPER_DEVICE_ID
+        if not device_id:
+            tok_data = self.api._fetch_tokens_from_wrapper()
+            if isinstance(tok_data, dict):
+                device_id = str(
+                    tok_data.get("device_id")
+                    or tok_data.get("deviceId")
+                    or tok_data.get("deviceID")
+                    or tok_data.get("guid")
+                    or ""
+                ).strip()
+
+        key_fields = ("aesKey", "aes_key", "key", "keyHex", "key_hex", "decryptionKey", "decryption_key")
+        iv_fields = ("aesIv", "aes_iv", "iv", "ivHex", "iv_hex", "defaultIv", "default_iv")
+        for src in sources:
+            raw_k = next((src.get(k) for k in key_fields if src.get(k)), None)
+            raw_iv = next((src.get(k) for k in iv_fields if src.get(k)), None)
+            key_bytes = self._decode_16bytes(raw_k)
+            iv_bytes = self._decode_16bytes(raw_iv) or (fallback_iv if fallback_iv and len(fallback_iv) == 16 else b"")
+            if key_bytes:
+                return (key_bytes, iv_bytes), device_id
+
+        content_key = None
+        for src in sources:
+            for ck_field in ("contentKey", "content_key", "ckc", "ck", "license"):
+                if src.get(ck_field):
+                    content_key = src.get(ck_field)
+                    break
+            if content_key:
+                break
+            sr = src.get("streaming-response")
+            if isinstance(sr, dict):
+                skeys = sr.get("streaming-keys") or []
+                if isinstance(skeys, list):
+                    for item in skeys:
+                        if isinstance(item, dict):
+                            ck_val = item.get("license") or item.get("contentKey") or item.get("ckc")
+                            if ck_val:
+                                content_key = ck_val
+                                break
+            if content_key:
+                break
+
+        if not content_key:
+            return None, device_id
+
+        try:
+            key_bytes, iv_bytes = self._extract_with_rinha(content_key, device_id)
+            return (key_bytes, iv_bytes), device_id
+        except Exception as e:
+            print(f"⚠️ [Rinha WARN] 解包 contentKey 失败 (ID={adam_id}): {e}")
+            return None, device_id
+
+    def get_aes_key(self, adam_id: str, skd_uri: str, force_refresh: bool = False, fallback_iv: Optional[bytes] = None, fallback_song_id: str = ""):
         if not skd_uri:
             return None
         if skd_uri == FIXED_KEY_URI or self.is_fake_skd(skd_uri):
@@ -5029,61 +5864,35 @@ class AppleStreamEngine:
                     self.aes_key_cache[skd_uri] = db_pair
                     return db_pair
 
-            raw_text = self.fetch_key_from_wrapper(adam_id, skd_uri, force_refresh=force_refresh)
-            try:
-                payload = json.loads(raw_text)
-            except Exception:
-                return None
+            candidate_ids = []
+            if adam_id:
+                candidate_ids.append(str(adam_id))
+            m_pid = re.search(r"/[pP](\d+)/", skd_uri)
+            if m_pid and m_pid.group(1) != "000000000" and m_pid.group(1) not in candidate_ids:
+                candidate_ids.append(m_pid.group(1))
+            if fallback_song_id and str(fallback_song_id) not in candidate_ids:
+                candidate_ids.append(str(fallback_song_id))
 
-            if not isinstance(payload, dict):
-                return None
-
-            device_id = str(
-                payload.get("device_id")
-                or payload.get("deviceId")
-                or payload.get("deviceID")
-                or payload.get("guid")
-                or WRAPPER_DEVICE_ID
-                or ""
-            ).strip()
-            if not device_id:
-                tok_data = self.api._fetch_tokens_from_wrapper()
-                if isinstance(tok_data, dict):
-                    device_id = str(
-                        tok_data.get("device_id")
-                        or tok_data.get("deviceId")
-                        or tok_data.get("deviceID")
-                        or tok_data.get("guid")
-                        or ""
-                    ).strip()
-            aes_key_b64 = payload.get("aesKey")
-            aes_iv_b64 = payload.get("aesIv")
-            if aes_key_b64 and aes_iv_b64:
+            last_raw = ""
+            for idx, cid in enumerate(candidate_ids):
                 try:
-                    key_bytes = base64.b64decode(aes_key_b64)
-                    iv_bytes = base64.b64decode(aes_iv_b64)
-                    if len(key_bytes) == 16 and len(iv_bytes) == 16:
-                        pair = (key_bytes, iv_bytes)
-                        self.aes_key_cache[skd_uri] = pair
-                        self._save_aes_key_to_db(adam_id, skd_uri, key_bytes, iv_bytes, device_id)
-                        return pair
+                    raw_text = self.fetch_key_from_wrapper(cid, skd_uri, force_refresh=force_refresh or idx > 0)
                 except Exception as e:
-                    print(f"⚠️ [AES WARN] 解析 aesKey/aesIv 失败 (ID={adam_id}): {e}")
+                    if idx + 1 == len(candidate_ids):
+                        print(f"⚠️ [KEY WARN] Wrapper 获取密钥失败 (ID={cid}, uri={skd_uri}): {e}")
+                    continue
+                last_raw = raw_text
+                pair, device_id = self._parse_key_payload(raw_text, cid, fallback_iv=fallback_iv)
+                if pair is not None:
+                    key_bytes, iv_bytes = pair
+                    self.aes_key_cache[skd_uri] = pair
+                    self._save_aes_key_to_db(cid, skd_uri, key_bytes, iv_bytes, device_id)
+                    return pair
+                self.template_cache.pop(f"{cid}_{skd_uri}", None)
 
-            content_key = payload.get("contentKey")
-            if not content_key:
-                return None
-
-            try:
-                key_bytes, iv_bytes = self._extract_with_rinha(content_key, device_id)
-            except Exception as e:
-                print(f"⚠️ [Rinha WARN] 解包 contentKey 失败 (ID={adam_id}): {e}")
-                return None
-
-            pair = (key_bytes, iv_bytes)
-            self.aes_key_cache[skd_uri] = pair
-            self._save_aes_key_to_db(adam_id, skd_uri, key_bytes, iv_bytes, device_id)
-            return pair
+            if last_raw:
+                print(f"⚠️ [KEY WARN] 未能从 Wrapper 响应提取密钥 (ID={adam_id}, uri={skd_uri}): {str(last_raw)[:200]}")
+            return None
 
     def is_track_atmos(self, song_id: str) -> bool:
         sid = str(song_id or "").strip()
@@ -5110,139 +5919,85 @@ class AppleStreamEngine:
 
     def check_m3u8_from_wrapper(self, adam_id: str):
         adam_str = str(adam_id).strip()
-        adam_bytes = adam_str.encode("utf-8")
-        if not adam_bytes:
+        if not adam_str:
             return ""
+        try:
+            resp = requests.get(f"{WRAPPER_URL}/m3u8", params={"adamId": adam_str}, timeout=30.0)
+            if resp.status_code == 200:
+                payload = resp.json()
+                if isinstance(payload, dict) and payload.get("code", 0) == 0:
+                    data = payload.get("data", payload)
+                    m3u8 = data.get("m3u8", "") if isinstance(data, dict) else ""
+                    if m3u8 and ".m3u8" in str(m3u8):
+                        return str(m3u8).strip()
+        except Exception as e:
+            print(f"⚠️ [M3U8 WARN] Wrapper HTTP /m3u8 请求异常 (ID={adam_id}): {e}")
+        return ""
 
-        def _query_m3u8_http():
-            base = WRAPPER_URL or (WRAPPER_HOST.rstrip("/") if str(WRAPPER_HOST).startswith(("http://", "https://")) else f"http://{WRAPPER_HOST}:{WRAPPER_PORT}")
-            try:
-                resp = requests.get(f"{base}/m3u8", params={"adamId": adam_str}, timeout=30.0)
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    if isinstance(payload, dict) and payload.get("code", 0) == 0:
-                        data = payload.get("data", payload)
-                        m3u8 = data.get("m3u8", "") if isinstance(data, dict) else ""
-                        if m3u8 and ".m3u8" in str(m3u8):
-                            return str(m3u8).strip()
-            except Exception as e:
-                print(f"⚠️ [M3U8 WARN] Wrapper HTTP /m3u8 请求异常 (ID={adam_id}): {e}")
-            return ""
-
-        if WRAPPER_URL or str(WRAPPER_HOST).startswith(("http://", "https://")):
-            return _query_m3u8_http()
-
-        with M3U_LOCK:
-            s = None
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                s.settimeout(60.0)
-                s.connect((WRAPPER_HOST, WRAPPER_PORT))
-
-                payload = b"M3U:" + bytes([len(adam_bytes)]) + adam_bytes
-                s.sendall(payload)
-
-                resp = b""
-                while True:
-                    try:
-                        chunk = s.recv(4096)
-                        if not chunk:
-                            break
-                        resp += chunk
-                        if b"\n" in resp:
-                            break
-                    except socket.timeout:
-                        break
-                s.close()
-                s = None
-
-                m3u8_text = resp.decode("utf-8", errors="ignore").strip()
-                if m3u8_text and m3u8_text.lower() != "none":
-                    for part in m3u8_text.split():
-                        if part.startswith("http") and ".m3u8" in part:
-                            return part.strip("\"'")
-                    if ".m3u8" in m3u8_text:
-                        return m3u8_text
-            except Exception as e:
-                if s:
-                    try:
-                        s.close()
-                    except Exception:
-                        pass
-                print(f"⚠️ [M3U8 WARN] Wrapper M3U 请求异常 (ID={adam_id}): {e}")
-        return _query_m3u8_http()
+    @staticmethod
+    def _response_has_key_material(res_text: str) -> bool:
+        if not res_text:
+            return False
+        try:
+            obj = json.loads(res_text)
+        except Exception:
+            return bool(str(res_text).strip())
+        if not isinstance(obj, dict):
+            return False
+        targets = [obj]
+        if isinstance(obj.get("data"), dict):
+            targets.append(obj["data"])
+        for t in targets:
+            for k in ("aesKey", "aes_key", "key", "keyHex", "key_hex", "decryptionKey", "decryption_key", "contentKey", "content_key", "ckc", "ck", "license"):
+                if t.get(k):
+                    return True
+            sr = t.get("streaming-response")
+            if isinstance(sr, dict) and sr.get("streaming-keys"):
+                return True
+        return False
 
     def fetch_key_from_wrapper(self, adam_id: str, skd_uri: str, force_refresh: bool = False):
         cache_key = f"{adam_id}_{skd_uri}"
         if not force_refresh and cache_key in self.template_cache:
             return self.template_cache[cache_key]
 
-        def _query_http(q_str: str):
-            base = WRAPPER_URL or (WRAPPER_HOST.rstrip("/") if str(WRAPPER_HOST).startswith(("http://", "https://")) else f"http://{WRAPPER_HOST}:{WRAPPER_PORT}")
+        def _normalize_body(body_text: str):
+            text = body_text.strip()
+            if not text:
+                return 502, "empty response"
             try:
-                resp = requests.get(f"{base}/key?{q_str}", timeout=60.0)
+                data = json.loads(text)
+            except Exception:
+                return 200, text
+            if isinstance(data, dict) and data.get("code", 0) != 0:
+                return int(data.get("code", 500)), str(data.get("msg", "error"))
+            out_data = data["data"] if (isinstance(data, dict) and data.get("data") is not None) else data
+            return 200, json.dumps(out_data) if isinstance(out_data, dict) else str(out_data)
+
+        def _query_http(q_str: str):
+            try:
+                resp = requests.get(f"{WRAPPER_URL}/key?{q_str}", timeout=60.0)
                 if resp.status_code == 200:
-                    data = resp.json()
-                    if isinstance(data, dict) and data.get("code", 0) != 0:
-                        return int(data.get("code", 500)), str(data.get("msg", "error"))
-                    out_data = data.get("data", data) if isinstance(data, dict) else data
-                    return 200, json.dumps(out_data) if isinstance(out_data, dict) else str(out_data)
+                    return _normalize_body(resp.text)
                 return resp.status_code, resp.text
             except Exception as e:
                 return 502, str(e)
 
-        def _query(q_str: str):
-            if WRAPPER_URL or str(WRAPPER_HOST).startswith(("http://", "https://")):
-                return _query_http(q_str)
-            s = None
-            try:
-                s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-                s.settimeout(60.0)
-                s.connect((WRAPPER_HOST, WRAPPER_PORT))
-                req_str = f"KEY:GET /?{q_str} HTTP/1.1\r\nHost: 127.0.0.1:wrapper\r\nConnection: close\r\n\r\n"
-                s.sendall(req_str.encode("utf-8"))
-                resp = b""
-                while True:
-                    chunk = s.recv(4096)
-                    if not chunk:
-                        break
-                    resp += chunk
-                if b"\r\n\r\n" in resp:
-                    header, body = resp.split(b"\r\n\r\n", 1)
-                    status_line = header.split(b"\r\n")[0].decode("utf-8", errors="ignore")
-                    status_code = int(status_line.split(" ")[1])
-                    if status_code == 200:
-                        data = json.loads(body.decode("utf-8", errors="ignore"))
-                        if isinstance(data, dict) and data.get("code", 0) != 0:
-                            return int(data.get("code", 500)), str(data.get("msg", "error"))
-                        out_data = data.get("data", data) if isinstance(data, dict) else data
-                        return 200, json.dumps(out_data) if isinstance(out_data, dict) else str(out_data)
-                    if status_code == 400 and not body.strip():
-                        return _query_http(q_str)
-                    return status_code, body.decode("utf-8", errors="ignore")
-            except Exception as e:
-                return _query_http(q_str)
-            finally:
-                if s:
-                    try:
-                        s.close()
-                    except Exception:
-                        pass
-            return _query_http(q_str)
-
         clean_query = f"adamId={urllib.parse.quote(str(adam_id))}&uri={urllib.parse.quote(skd_uri, safe='')}"
-        code, res_text = _query(clean_query)
-        if code != 200 and skd_uri:
+        code, res_text = _query_http(clean_query)
+        if (code != 200 or not self._response_has_key_material(res_text)) and skd_uri:
             m_pid = re.search(r"/[pP](\d+)/", skd_uri)
             if m_pid and m_pid.group(1) != str(adam_id) and m_pid.group(1) != "000000000":
                 alt_query = f"adamId={m_pid.group(1)}&uri={urllib.parse.quote(skd_uri, safe='')}"
-                code, res_text = _query(alt_query)
+                alt_code, alt_text = _query_http(alt_query)
+                if alt_code == 200 and (code != 200 or self._response_has_key_material(alt_text)):
+                    code, res_text = alt_code, alt_text
 
         if code != 200:
             raise RuntimeError(f"Wrapper KEY 协议返回错误 ({code}): {res_text}")
 
-        self.template_cache[cache_key] = res_text
+        if self._response_has_key_material(res_text):
+            self.template_cache[cache_key] = res_text
         return res_text
 
     async def get_skd_from_stream(self, stream_url: str, client: httpx.AsyncClient):
@@ -5260,7 +6015,7 @@ class AppleStreamEngine:
             print(f"⚠️ [WARN] 提取子流 skd:// 失败: {e}")
         return ""
 
-    async def _parse_master_and_pick(self, master_text: str, master_url: str, prefer_quality: str, client: httpx.AsyncClient):
+    async def _parse_master_and_pick(self, master_text: str, master_url: str, prefer_quality: str, client: httpx.AsyncClient, fetch_skd: bool = True):
         lines = [l.strip() for l in master_text.splitlines() if l.strip()]
         skd_uri = ""
         for sm in re.findall(r'#EXT-X-SESSION-KEY:.*?URI="(skd://[^"]+)"', master_text):
@@ -5302,12 +6057,22 @@ class AppleStreamEngine:
                     else:
                         raw_codec = "mp4a.40.2"
                 bm = re.search(r'-(\d+)$', group_id)
-                bw = int(bm.group(1)) * 1000 if bm else (768000 if raw_codec == "ec-3" else 256000)
+                if bm:
+                    raw_bw_num = int(bm.group(1))
+                    if raw_codec in ("ec-3", "ec3", "ac-4", "ac-3") and raw_bw_num > 1000:
+                        bw = (raw_bw_num % 1000) * 1000
+                    else:
+                        bw = raw_bw_num * 1000
+                else:
+                    bw = 768000 if raw_codec in ("ec-3", "ec3", "ac-4") else 256000
+                ch_count = 6 if raw_codec in ("ec-3", "ec3", "ac-4", "ac-3") else 2
                 variants.append({
                     "codecs": raw_codec.lower(),
                     "bandwidth": bw,
+                    "avgBandwidth": bw,
                     "sampleRate": 48000,
                     "bitDepth": 16,
+                    "channels": ch_count,
                     "streamUrl": stream_url,
                     "priority": bw
                 })
@@ -5322,8 +6087,12 @@ class AppleStreamEngine:
                 stream_url = urllib.parse.urljoin(master_url, nxt)
                 cm = re.search(r'CODECS="([^"]+)"', line)
                 codecs = cm.group(1) if cm else "mp4a.40.2"
-                bm = re.search(r'(?:^|,)\s*BANDWIDTH=(\d+)', line) or re.search(r'AVERAGE-BANDWIDTH=(\d+)', line)
-                bw = int(bm.group(1)) if bm else 0
+                abm = re.search(r'AVERAGE-BANDWIDTH=(\d+)', line)
+                bm = re.search(r'(?:^|,)\s*BANDWIDTH=(\d+)', line)
+                avg_bw = int(abm.group(1)) if abm else 0
+                bw = int(bm.group(1)) if bm else avg_bw
+                if not avg_bw:
+                    avg_bw = bw
                 sr = re.search(r"AUDIO-SAMPLERATE=(\d+)", line)
                 bd = re.search(r"AUDIO-BITDEPTH=(\d+)", line)
                 sr_val = int(sr.group(1)) if sr else 0
@@ -5348,12 +6117,15 @@ class AppleStreamEngine:
                         bd_val = int(m_bd.group(1))
 
                 lc = codecs.lower()
+                ch_count = 6 if lc in ("ec-3", "ec3", "ac-4", "ac-3") else 2
                 priority = (200000000 + (bd_val * 10000000) + (sr_val * 100) + (bw // 1000)) if lc == "alac" else bw
                 variants.append({
                     "codecs": lc,
                     "bandwidth": bw,
+                    "avgBandwidth": avg_bw,
                     "sampleRate": sr_val,
                     "bitDepth": bd_val,
+                    "channels": ch_count,
                     "streamUrl": stream_url,
                     "priority": priority
                 })
@@ -5394,7 +6166,7 @@ class AppleStreamEngine:
             else:
                 picked = variants[0]
 
-        if not skd_uri:
+        if fetch_skd and not skd_uri:
             skd_uri = await self.get_skd_from_stream(picked["streamUrl"], client)
 
         picked["skdUri"] = skd_uri
@@ -5407,7 +6179,9 @@ class AppleStreamEngine:
 
         init_seg = None
         key_uri = None
+        key_iv = None
         current_key = None
+        current_iv = None
         duration = 0.0
         pending_duration = 0.0
         pending_range = None
@@ -5426,15 +6200,27 @@ class AppleStreamEngine:
             if not line:
                 continue
             if line.startswith("#EXT-X-KEY:"):
-                if 'URI="data:' in line or "com.microsoft.playready" in line or "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" in line:
+                line_lower = line.lower()
+                if (
+                    'uri="data:' in line_lower
+                    or "com.microsoft.playready" in line_lower
+                    or "edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" in line_lower
+                    or "9a04f079-9840-4286-ab92-e65be0885f95" in line_lower
+                ):
+                    continue
+                if "keyformat=" in line_lower and "com.apple.streamingkeydelivery" not in line_lower and "identity" not in line_lower:
                     continue
                 m_method = re.search(r"METHOD=([^,]+)", line)
                 m_uri = re.search(r'URI="([^"]+)"', line)
+                m_iv = re.search(r"IV=0x([0-9a-fA-F]{32})", line, re.I)
                 method = m_method.group(1) if m_method else ""
                 uri = m_uri.group(1) if m_uri else ""
                 current_key = None if (method == "NONE" or not uri) else uri
+                current_iv = bytes.fromhex(m_iv.group(1)) if m_iv else None
                 if current_key and not self.is_fake_skd(current_key) and not key_uri:
                     key_uri = current_key
+                    if current_iv:
+                        key_iv = current_iv
             elif line.startswith("#EXT-X-MAP:"):
                 m_uri = re.search(r'URI="([^"]+)"', line)
                 m_rng = re.search(r'BYTERANGE="([^"]+)"', line)
@@ -5487,7 +6273,9 @@ class AppleStreamEngine:
                     "end": end,
                     "time": duration,
                     "duration": pending_duration,
-                    "key": seg_key
+                    "key": seg_key,
+                    "keyUri": current_key if seg_key == "track" else None,
+                    "keyIv": current_iv
                 })
                 duration += pending_duration
                 pending_duration = 0.0
@@ -5510,7 +6298,9 @@ class AppleStreamEngine:
         return {
             "url": init_seg["url"],
             "adamId": adam_id,
+            "songId": str(fallback_adam_id),
             "keyUri": key_uri,
+            "keyIv": key_iv,
             "init": init_seg,
             "segments": segments,
             "duration": duration,
@@ -5528,62 +6318,62 @@ class AppleStreamEngine:
         if mu_token:
             headers["Media-User-Token"] = mu_token
 
-        async with httpx.AsyncClient(timeout=15.0, verify=False) as client:
-            master_url = ""
-            master_text = ""
+        client = self._get_audio_http_client()
+        master_url = ""
+        master_text = ""
 
-            if is_video:
-                mv_meta = await self.get_mv_metadata(song_id)
-                master_url = mv_meta.get("masterUrl", "")
-                master_text = mv_meta.get("masterBody", "")
+        if is_video:
+            mv_meta = await self.get_mv_metadata(song_id)
+            master_url = mv_meta.get("masterUrl", "")
+            master_text = mv_meta.get("masterBody", "")
 
-            if not master_url and prefer_quality in ("hi-res-lossless", "lossless", "atmos"):
-                master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, song_id)
+        if not master_url and prefer_quality in ("hi-res-lossless", "lossless", "atmos"):
+            master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, song_id)
 
-            if not master_url:
-                regions_to_check = []
-                if self.api.storefront not in STOREFRONT_REGIONS:
-                    regions_to_check.append(self.api.storefront)
-                regions_to_check.extend(STOREFRONT_REGIONS)
-                for sf in regions_to_check:
-                    api_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/songs/{song_id}?extend=extendedAssetUrls"
-                    try:
-                        resp = await client.get(api_url, headers=headers)
-                        if resp.status_code == 200:
-                            data = resp.json().get("data", [])
-                            if data:
-                                master_url = data[0].get("attributes", {}).get("extendedAssetUrls", {}).get("enhancedHls", "")
-                                if master_url:
-                                    break
-                    except Exception:
-                        continue
+        if not master_url:
+            api_url = f"https://amp-api.music.apple.com/v1/catalog/{self.api.storefront}/songs/{song_id}?extend=extendedAssetUrls"
+            try:
+                resp = await client.get(api_url, headers=headers)
+                if resp.status_code == 200:
+                    data = resp.json().get("data", [])
+                    if data:
+                        master_url = data[0].get("attributes", {}).get("extendedAssetUrls", {}).get("enhancedHls", "")
+            except Exception:
+                pass
 
-            if not master_url:
-                master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, song_id)
-            if not master_url:
-                raise RuntimeError(f"无法获取曲目 {song_id} 的 HLS 播放列表")
+        if not master_url:
+            master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, song_id)
+        if not master_url:
+            raise RuntimeError(f"无法获取曲目 {song_id} 的 HLS 播放列表")
 
-            if not master_text:
-                m_resp = await client.get(master_url)
-                m_resp.raise_for_status()
-                master_text = m_resp.text
-            picked = await self._parse_master_and_pick(master_text, master_url, prefer_quality, client)
+        if not master_text:
+            m_resp = await client.get(master_url)
+            m_resp.raise_for_status()
+            master_text = m_resp.text
+        picked = await self._parse_master_and_pick(master_text, master_url, prefer_quality, client)
 
-            sub_resp = await client.get(picked["streamUrl"])
-            sub_resp.raise_for_status()
-            playlist = self._parse_media_playlist(sub_resp.text, picked["streamUrl"], song_id, picked["skdUri"])
-            playlist["codecs"] = picked["codecs"]
-            playlist["sampleRate"] = picked["sampleRate"]
-            playlist["bitDepth"] = picked["bitDepth"]
-            playlist["streamUrl"] = picked["streamUrl"]
+        sub_resp = await client.get(picked["streamUrl"])
+        sub_resp.raise_for_status()
+        playlist = self._parse_media_playlist(sub_resp.text, picked["streamUrl"], song_id, picked["skdUri"])
+        playlist["codecs"] = picked["codecs"]
+        playlist["sampleRate"] = picked["sampleRate"]
+        playlist["bitDepth"] = picked["bitDepth"]
+        playlist["bandwidth"] = picked.get("bandwidth", 0)
+        playlist["avgBandwidth"] = picked.get("avgBandwidth", 0)
+        playlist["channels"] = picked.get("channels", 6 if picked["codecs"] in ("ec-3", "ec3", "ac-4", "ac-3") else 2)
+        playlist["streamUrl"] = picked["streamUrl"]
 
-            self.track_cache[cache_key] = playlist
-            return playlist
+        if not is_video:
+            self._store_audio_metrics(song_id, prefer_quality, playlist)
+        self.track_cache[cache_key] = playlist
+        return playlist
 
     async def _fetch_range_bytes(self, client: httpx.AsyncClient, url: str, start: Optional[int], end: Optional[int]):
         has_range = start is not None and end is not None
         length = (end - start + 1) if has_range else 0
         for attempt in range(4):
+            if client.is_closed:
+                raise asyncio.CancelledError()
             try:
                 headers = {"User-Agent": "Mozilla/5.0"}
                 if has_range:
@@ -5594,18 +6384,24 @@ class AppleStreamEngine:
                 if has_range and resp.status_code == 200 and max(len(buf), length) != length:
                     buf = buf[start : end + 1]
                 return buf
+            except asyncio.CancelledError:
+                raise
             except Exception:
-                if attempt == 3:
+                if client.is_closed or attempt == 3:
                     raise
                 await asyncio.sleep(0.4 * (2 ** attempt))
 
     async def get_patched_init(self, track_info: dict, client: httpx.AsyncClient):
         cache_key = f"{track_info['url']}_{track_info['init']['start']}_{track_info['init']['end']}"
         if cache_key in self.init_cache:
+            track_info["tenc"] = self.init_tenc_cache.get(cache_key) or {}
             return self.init_cache[cache_key]
         raw_init = await self._fetch_range_bytes(client, track_info["url"], track_info["init"]["start"], track_info["init"]["end"])
+        tenc_info = await asyncio.to_thread(_extract_tenc_info, raw_init)
         patched = await asyncio.to_thread(_patch_init_mp4, raw_init)
+        self.init_tenc_cache[cache_key] = tenc_info
         self.init_cache[cache_key] = patched
+        track_info["tenc"] = tenc_info
         return patched
 
     async def decrypt_segment(self, track_info: dict, seg: dict, patched_init: bytes, client: httpx.AsyncClient):
@@ -5615,15 +6411,653 @@ class AppleStreamEngine:
         if not seg_key:
             return raw_seg
 
-        target_uri = FIXED_KEY_URI if seg_key == "fixed" else track_info["keyUri"]
-        aes_pair = await asyncio.to_thread(self.get_aes_key, track_info["adamId"], target_uri)
+        target_uri = FIXED_KEY_URI if seg_key == "fixed" else (seg.get("keyUri") or track_info["keyUri"])
+        fallback_iv = seg.get("keyIv") or track_info.get("keyIv")
+        fallback_song_id = track_info.get("songId") or ""
+        aes_pair = await asyncio.to_thread(self.get_aes_key, track_info["adamId"], target_uri, False, fallback_iv, fallback_song_id)
         if aes_pair is None and seg_key == "track":
-            aes_pair = await asyncio.to_thread(self.get_aes_key, track_info["adamId"], target_uri, True)
+            aes_pair = await asyncio.to_thread(self.get_aes_key, track_info["adamId"], target_uri, True, fallback_iv, fallback_song_id)
         if aes_pair is None:
             raise RuntimeError(f"无法获取曲目 {track_info['adamId']} 的 AES 解密密钥 (uri={target_uri})")
 
         key_bytes, iv_bytes = aes_pair
-        return await asyncio.to_thread(_decrypt_fmp4_cbcs, raw_seg, key_bytes, iv_bytes)
+        tenc = track_info.get("tenc") or {}
+        return await asyncio.to_thread(
+            _decrypt_fmp4_cbcs,
+            raw_seg,
+            key_bytes,
+            iv_bytes,
+            int(tenc.get("crypt_blocks") or 0),
+            int(tenc.get("skip_blocks") or 0),
+            tenc.get("constant_iv")
+        )
+
+    def _get_audio_http_client(self) -> httpx.AsyncClient:
+        if self._audio_http_client is None or self._audio_http_client.is_closed:
+            self._audio_http_client = httpx.AsyncClient(
+                timeout=30.0,
+                verify=False,
+                limits=httpx.Limits(max_keepalive_connections=40, max_connections=80)
+            )
+        return self._audio_http_client
+
+    @staticmethod
+    def fix_fmp4_duration(init_bytes: bytes, total_duration_sec: float) -> bytes:
+        if not total_duration_sec or total_duration_sec <= 0:
+            return init_bytes
+        data = bytearray(init_bytes)
+        movie_timescale = 1000
+        mvhd_idx = data.find(b'mvhd')
+        if mvhd_idx != -1:
+            mv_v = data[mvhd_idx + 4]
+            ts_off = mvhd_idx + 16 if mv_v == 0 else mvhd_idx + 24
+            movie_timescale = int.from_bytes(data[ts_off:ts_off+4], 'big')
+
+        def patch_box(box_name: bytes, is_tkhd=False):
+            idx = data.find(box_name)
+            if idx == -1:
+                return
+            version = data[idx + 4]
+            if is_tkhd:
+                dur_offset = (idx + 24) if version == 0 else (idx + 32)
+                new_dur = int(total_duration_sec * movie_timescale)
+                if version == 0:
+                    data[dur_offset:dur_offset+4] = new_dur.to_bytes(4, 'big')
+                else:
+                    data[dur_offset:dur_offset+8] = new_dur.to_bytes(8, 'big')
+                return
+            ts_off = (idx + 16) if version == 0 else (idx + 24)
+            dur_off = (idx + 20) if version == 0 else (idx + 28)
+            ts = int.from_bytes(data[ts_off:ts_off+4], 'big')
+            new_dur = int(total_duration_sec * ts)
+            if version == 0:
+                data[dur_off:dur_off+4] = new_dur.to_bytes(4, 'big')
+            else:
+                data[dur_off:dur_off+8] = new_dur.to_bytes(8, 'big')
+
+        try:
+            patch_box(b'mvhd')
+            patch_box(b'tkhd', is_tkhd=True)
+            patch_box(b'mdhd')
+        except Exception:
+            pass
+        return bytes(data)
+
+    @staticmethod
+    def build_audio_layout(track_info: dict):
+        cached = track_info.get("_layout")
+        if cached is not None:
+            return cached
+        init_info = track_info.get("init") or {}
+        if init_info.get("start") is None or init_info.get("end") is None:
+            return None
+        init_len = int(init_info["end"]) - int(init_info["start"]) + 1
+        if init_len <= 0:
+            return None
+        entries = [{"kind": "init", "seg_idx": -1, "start": 0, "end": init_len - 1, "length": init_len}]
+        cursor = init_len
+        for idx, seg in enumerate(track_info.get("segments") or []):
+            if seg.get("start") is None or seg.get("end") is None:
+                return None
+            seg_len = int(seg["end"]) - int(seg["start"]) + 1
+            if seg_len <= 0:
+                return None
+            entries.append({"kind": "seg", "seg_idx": idx, "start": cursor, "end": cursor + seg_len - 1, "length": seg_len})
+            cursor += seg_len
+        layout = (entries, cursor)
+        track_info["_layout"] = layout
+        return layout
+
+    async def ensure_track_keys(self, track_info: dict, fallback_song_id: str = ""):
+        seen_uris = set()
+        for seg in track_info.get("segments") or []:
+            if seg.get("key") == "track":
+                t_uri = seg.get("keyUri") or track_info.get("keyUri")
+                if t_uri and t_uri not in seen_uris:
+                    seen_uris.add(t_uri)
+                    t_iv = seg.get("keyIv") or track_info.get("keyIv")
+                    fb_sid = track_info.get("songId") or fallback_song_id
+                    pair = await asyncio.to_thread(self.get_aes_key, track_info["adamId"], t_uri, False, t_iv, fb_sid)
+                    if pair is None:
+                        pair = await asyncio.to_thread(self.get_aes_key, track_info["adamId"], t_uri, True, t_iv, fb_sid)
+                    if pair is None:
+                        raise RuntimeError(f"无法获取曲目 {track_info['adamId']} 的 AES 解密密钥 (uri={t_uri})")
+
+    async def get_audio_init_bytes(self, track_info: dict) -> bytes:
+        init_info = track_info["init"]
+        cache_key = f"init:{track_info['url']}:{init_info['start']}:{init_info['end']}:{round(float(track_info.get('duration') or 0), 2)}"
+        cached = self.audio_seg_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        client = self._get_audio_http_client()
+        patched_init = await self.get_patched_init(track_info, client)
+        total_dur = float(track_info.get("duration") or 0)
+        if total_dur > 0:
+            patched_init = self.fix_fmp4_duration(patched_init, total_dur)
+        self.audio_seg_cache[cache_key] = patched_init
+        return patched_init
+
+    async def get_audio_segment_bytes(self, track_info: dict, seg_idx: int) -> bytes:
+        segments = track_info["segments"]
+        if seg_idx < 0 or seg_idx >= len(segments):
+            raise IndexError("audio segment index out of range")
+        seg = segments[seg_idx]
+        seg_url = seg.get("url") or track_info["url"]
+        cache_key = f"seg:{seg_url}:{seg['start']}:{seg['end']}"
+        cached = self.audio_seg_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        existing = self._audio_seg_inflight.get(cache_key)
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+
+        async def _run():
+            client = self._get_audio_http_client()
+            patched_init = await self.get_audio_init_bytes(track_info)
+            decrypted = await self.decrypt_segment(track_info, seg, patched_init, client)
+            self.audio_seg_cache[cache_key] = decrypted
+            return decrypted
+
+        task = asyncio.create_task(_run())
+        self._audio_seg_inflight[cache_key] = task
+
+        def _cleanup(t, k=cache_key):
+            if self._audio_seg_inflight.get(k) is t:
+                self._audio_seg_inflight.pop(k, None)
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
+    def prefetch_audio_segments(self, track_info: dict, start_idx: int, count: int = 6):
+        segments = track_info.get("segments") or []
+        total = len(segments)
+        end_idx = min(total, max(0, start_idx) + count)
+        for idx in range(max(0, start_idx), end_idx):
+            seg = segments[idx]
+            seg_url = seg.get("url") or track_info["url"]
+            cache_key = f"seg:{seg_url}:{seg['start']}:{seg['end']}"
+            if cache_key in self.audio_seg_cache or cache_key in self._audio_seg_inflight:
+                continue
+
+            async def _bg_fetch(i=idx):
+                async with self._audio_prefetch_sem:
+                    await self.get_audio_segment_bytes(track_info, i)
+
+            task = asyncio.create_task(_bg_fetch())
+
+            def _ignore_exc(t):
+                if not t.cancelled():
+                    try:
+                        t.exception()
+                    except Exception:
+                        pass
+
+            task.add_done_callback(_ignore_exc)
+
+    def _get_mv_http_client(self) -> httpx.AsyncClient:
+        if self._mv_http_client is None or self._mv_http_client.is_closed:
+            self._mv_http_client = httpx.AsyncClient(
+                timeout=30.0,
+                verify=False,
+                limits=httpx.Limits(max_keepalive_connections=40, max_connections=80)
+            )
+        return self._mv_http_client
+
+    async def _parse_mv_master_and_pick(self, master_text: str, master_url: str, client: httpx.AsyncClient, max_bitrate: int = 0, max_height: int = 0, prefer_lowest_bitrate: bool = False):
+        lines = [l.strip() for l in (master_text or "").splitlines() if l.strip()]
+        skd_uri = ""
+        for sm in re.findall(r'#EXT-X-SESSION-KEY:.*?URI="(skd://[^"]+)"', master_text or ""):
+            if not self.is_fake_skd(sm):
+                skd_uri = sm
+                break
+
+        group_audio_codecs = {}
+        for line in lines:
+            if line.startswith("#EXT-X-STREAM-INF:"):
+                gm = re.search(r'AUDIO="([^"]+)"', line)
+                cm = re.search(r'CODECS="([^"]+)"', line)
+                if gm and cm:
+                    for c in cm.group(1).split(","):
+                        c_clean = c.strip()
+                        if re.match(r"^(mp4a|ec-3|ec3|ac-3|ac-4|alac)", c_clean, re.I):
+                            group_audio_codecs.setdefault(gm.group(1), c_clean)
+                            break
+
+        audio_groups = {}
+        video_variants = []
+        total_lines = len(lines)
+
+        for idx, line in enumerate(lines):
+            if line.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in line and 'URI="' in line:
+                um = re.search(r'URI="([^"]+)"', line)
+                gm = re.search(r'GROUP-ID="([^"]+)"', line)
+                if not um or not gm:
+                    continue
+                gid = gm.group(1)
+                a_url = urllib.parse.urljoin(master_url, um.group(1))
+                chm = re.search(r'CHANNELS="([^"]+)"', line)
+                ch_str = (chm.group(1) if chm else "").lower()
+                gid_l = gid.lower()
+                is_atmos = "joc" in ch_str or "atmos" in gid_l or "ec-3" in gid_l or "ec3" in gid_l
+                is_ac3 = "ac-3" in gid_l or "ac3" in gid_l
+                bm = re.search(r'-(\d+)$', gid)
+                bw = int(bm.group(1)) * 1000 if bm else (768000 if is_atmos else 256000)
+                audio_codec = group_audio_codecs.get(gid) or ("ec-3" if is_atmos else ("ac-3" if is_ac3 else "mp4a.40.2"))
+                audio_groups.setdefault(gid, []).append({
+                    "groupId": gid,
+                    "streamUrl": a_url,
+                    "isStereoAac": not is_atmos and not is_ac3,
+                    "isAtmos": is_atmos,
+                    "isDefault": "DEFAULT=YES" in line,
+                    "bandwidth": bw,
+                    "codec": audio_codec
+                })
+            elif line.startswith("#EXT-X-STREAM-INF:") and idx + 1 < total_lines:
+                rm = re.search(r'RESOLUTION=(\d+)x(\d+)', line)
+                if not rm:
+                    continue
+                nxt = lines[idx + 1]
+                if nxt.startswith("#"):
+                    continue
+                w, h = int(rm.group(1)), int(rm.group(2))
+                abm = re.search(r'AVERAGE-BANDWIDTH=(\d+)', line)
+                bm = re.search(r'(?:^|,)\s*BANDWIDTH=(\d+)', line)
+                avg_bw = int(abm.group(1)) if abm else 0
+                peak_bw = int(bm.group(1)) if bm else avg_bw
+                eff_bw = avg_bw or peak_bw
+                cm = re.search(r'CODECS="([^"]+)"', line)
+                codecs = cm.group(1) if cm else ""
+                cl = codecs.lower()
+                am = re.search(r'AUDIO="([^"]+)"', line)
+                audio_group = am.group(1) if am else ""
+                line_u = line.upper()
+                is_hdr = "dvh1" in cl or "dvhe" in cl or "VIDEO-RANGE=PQ" in line_u or "VIDEO-RANGE=HLG" in line_u
+                is_avc = "avc1" in cl
+                video_variants.append({
+                    "width": w,
+                    "height": h,
+                    "bandwidth": peak_bw,
+                    "avgBandwidth": eff_bw,
+                    "codecs": codecs,
+                    "audioGroup": audio_group,
+                    "streamUrl": urllib.parse.urljoin(master_url, nxt),
+                    "isAvc": is_avc,
+                    "isHdr": is_hdr
+                })
+
+        if not video_variants:
+            raise RuntimeError("MV Master M3U8 中未找到可用视频流")
+
+        candidates = video_variants
+        if max_height and max_height > 0:
+            within_h = [v for v in candidates if v["height"] <= max_height]
+            if within_h:
+                candidates = within_h
+            else:
+                candidates = [min(candidates, key=lambda v: (v["height"], v["avgBandwidth"]))]
+
+        if max_bitrate and max_bitrate > 0:
+            cap = int(max_bitrate) * 1000
+            within = [v for v in candidates if v["avgBandwidth"] <= cap]
+            if within:
+                candidates = within
+
+        def _has_stereo_aac(v):
+            return 1 if any(a["isStereoAac"] for a in audio_groups.get(v["audioGroup"], [])) else 0
+
+        candidates.sort(
+            key=lambda v: (
+                1 if (v["isAvc"] and not v["isHdr"]) else 0,
+                0 if v["isHdr"] else 1,
+                v["width"] * v["height"],
+                _has_stereo_aac(v),
+                -v["avgBandwidth"] if prefer_lowest_bitrate else v["avgBandwidth"],
+                -v["bandwidth"] if prefer_lowest_bitrate else v["bandwidth"]
+            ),
+            reverse=True
+        )
+        picked_video = candidates[0]
+
+        picked_audio = None
+        group_audios = audio_groups.get(picked_video["audioGroup"], [])
+        all_audios = [a for arr in audio_groups.values() for a in arr]
+        stereo_group = [a for a in group_audios if a["isStereoAac"]]
+        stereo_all = [a for a in all_audios if a["isStereoAac"]]
+        audio_pool = stereo_group or stereo_all or group_audios or all_audios
+        if audio_pool:
+            audio_pool = sorted(
+                audio_pool,
+                key=lambda a: (1 if a["isStereoAac"] else 0, 1 if a["isDefault"] else 0, a["bandwidth"]),
+                reverse=True
+            )
+            picked_audio = audio_pool[0]
+
+        return {"video": picked_video, "audio": picked_audio, "skdUri": skd_uri}
+
+    async def _acquire_mv_drm_key(self, adam_id: str, pr_uri: str, wv_uri: str, fp_uri: str, client: httpx.AsyncClient, mu_token: str) -> bytes:
+        import hashlib
+        if not pr_uri and not wv_uri and fp_uri and self.is_fake_skd(fp_uri):
+            from rinha.constants import PREFETCH_KEY
+            return bytes(PREFETCH_KEY)
+        cache_id = f"{adam_id}|{pr_uri}|{wv_uri}|{fp_uri}"
+        cached = self.mv_key_cache.get(cache_id)
+        if cached is not None:
+            return cached
+
+        db_key_uri = (
+            f"mv:{fp_uri}"
+            if (fp_uri and not self.is_fake_skd(fp_uri))
+            else f"mv:{adam_id}:{hashlib.sha256(cache_id.encode('utf-8')).hexdigest()[:32]}"
+        )
+        db_pair = await asyncio.to_thread(self._load_aes_key_from_db, db_key_uri)
+        if db_pair is not None and db_pair[0]:
+            self.mv_key_cache[cache_id] = db_pair[0]
+            return db_pair[0]
+
+        headers = self._build_mv_webplayback_headers(mu_token)
+        kid_match = re.search(r"skd://(?:.*/)?([A-Fa-f0-9]{32})", fp_uri or "", re.I)
+        kid_hex = kid_match.group(1).lower() if kid_match else ""
+
+        last_err = None
+        target_pr = pr_uri
+        if not target_pr and kid_hex:
+            try:
+                target_pr = mv_stream.create_playready_object_uri(kid_hex)
+            except Exception:
+                target_pr = ""
+
+        if target_pr:
+            try:
+                wrm_header = mv_stream.parse_playready_pssh(target_pr)
+                challenge_xml = mv_stream.playready_cdm.build_challenge(wrm_header)
+                challenge_b64 = base64.b64encode(challenge_xml.encode("utf-8")).decode("ascii")
+                resp = await client.post(
+                    "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+                    headers=headers,
+                    json={
+                        "challenge": challenge_b64,
+                        "key-system": "com.microsoft.playready",
+                        "uri": target_pr,
+                        "adamId": str(adam_id),
+                        "isLibrary": False,
+                        "user-initiated": True
+                    }
+                )
+                resp.raise_for_status()
+                lic_b64 = resp.json().get("license")
+                if not lic_b64:
+                    raise RuntimeError(f"PlayReady 响应缺少 license: {resp.text[:160]}")
+                key_bytes = mv_stream.playready_cdm.parse_license(mv_stream._b64_decode(lic_b64))
+                self.mv_key_cache[cache_id] = key_bytes
+                await asyncio.to_thread(self._save_aes_key_to_db, str(adam_id), db_key_uri, key_bytes, b"", "playready")
+                return key_bytes
+            except Exception as e:
+                last_err = e
+
+        wv_target = wv_uri or fp_uri
+        if wv_target or kid_hex:
+            try:
+                signed_chal, req_msg, req_uri = mv_stream.widevine_cdm.build_challenge(wv_target, kid_hex)
+                challenge_b64 = base64.b64encode(signed_chal).decode("ascii")
+                resp = await client.post(
+                    "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+                    headers=headers,
+                    json={
+                        "challenge": challenge_b64,
+                        "key-system": "com.widevine.alpha",
+                        "uri": req_uri,
+                        "adamId": str(adam_id),
+                        "isLibrary": False,
+                        "user-initiated": True
+                    }
+                )
+                resp.raise_for_status()
+                lic_b64 = resp.json().get("license")
+                if not lic_b64:
+                    raise RuntimeError(f"Widevine 响应缺少 license: {resp.text[:160]}")
+                key_bytes = mv_stream.widevine_cdm.parse_license(mv_stream._b64_decode(lic_b64), req_msg)
+                self.mv_key_cache[cache_id] = key_bytes
+                await asyncio.to_thread(self._save_aes_key_to_db, str(adam_id), db_key_uri, key_bytes, b"", "widevine")
+                return key_bytes
+            except Exception as e:
+                last_err = RuntimeError(f"PlayReady: {last_err}; Widevine: {e}")
+
+        raise RuntimeError(f"无法获取 MV {adam_id} 解密密钥: {last_err}")
+
+    async def prepare_mv_session(self, video_id: str, max_bitrate: int = 0, max_height: int = 0, prefer_lowest_bitrate: bool = False) -> dict:
+        vid = str(video_id).strip()
+        cache_key = f"mv_{vid}_{int(max_bitrate or 0)}_{int(max_height or 0)}_{1 if prefer_lowest_bitrate else 0}"
+        cached = self.mv_session_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        existing = self._mv_session_inflight.get(cache_key)
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+
+        async def _build_session():
+            mv_meta = await self.get_mv_metadata(vid)
+            master_url = mv_meta.get("masterUrl", "")
+            master_text = mv_meta.get("masterBody", "")
+            if not master_url or not master_text:
+                raise RuntimeError(f"无法获取 MV {vid} 的 Master 播放列表")
+
+            mu_token = await asyncio.to_thread(self.api._get_media_user_token, self.api.storefront)
+            if not mu_token:
+                raise RuntimeError("缺少 Media-User-Token，无法获取 MV License")
+
+            media_client = self._get_mv_http_client()
+            lic_client = self.api._get_worker_client()
+            picked = await self._parse_mv_master_and_pick(
+                master_text,
+                master_url,
+                media_client,
+                max_bitrate=max_bitrate,
+                max_height=max_height,
+                prefer_lowest_bitrate=prefer_lowest_bitrate
+            )
+            v_meta = picked["video"]
+            a_meta = picked["audio"]
+
+            async def _prep_one(stream_url: str, track_base: int, name: str):
+                pl_resp = await media_client.get(stream_url, headers={"User-Agent": "Mozilla/5.0"})
+                pl_resp.raise_for_status()
+                pl = mv_stream.parse_mv_media_playlist(pl_resp.text, stream_url)
+                raw_init = await self._fetch_range_bytes(media_client, pl["init"]["url"], pl["init"]["start"], pl["init"]["end"])
+
+                keys_map: Dict[str, bytes] = {}
+                seen = set()
+                for seg in pl["segments"]:
+                    kid_key = f"{seg['prKey']}|{seg['wvKey']}|{seg['fpKey']}"
+                    if kid_key == "||" or kid_key in seen:
+                        continue
+                    seen.add(kid_key)
+                    keys_map[kid_key] = await self._acquire_mv_drm_key(
+                        vid, seg["prKey"], seg["wvKey"], seg["fpKey"], lic_client, mu_token
+                    )
+
+                keep_h = b"vide" if name == "video" else b"soun"
+                stream_obj = await asyncio.to_thread(mv_stream.MVStream, raw_init, track_base, keep_h)
+                print(
+                    f"🔎 [MV INIT] ID={vid} {name} handlers={stream_obj.track_handlers} "
+                    f"dropped={stream_obj.dropped_tracks}"
+                )
+                return {
+                    "name": name,
+                    "playlist": pl,
+                    "rawInit": raw_init,
+                    "clearInit": stream_obj.clear_init,
+                    "trackBase": track_base,
+                    "keys": keys_map,
+                    "streamUrl": stream_url,
+                    "stream": stream_obj
+                }
+
+            if a_meta and a_meta.get("streamUrl"):
+                v_prep, a_prep = await asyncio.gather(
+                    _prep_one(v_meta["streamUrl"], 1, "video"),
+                    _prep_one(a_meta["streamUrl"], 100, "audio")
+                )
+            else:
+                v_prep = await _prep_one(v_meta["streamUrl"], 1, "video")
+                a_prep = None
+
+            total_dur = max(
+                float(v_prep["playlist"]["duration"] or 0.0),
+                float(a_prep["playlist"]["duration"] or 0.0) if a_prep else 0.0
+            )
+            if a_prep is not None:
+                muxed_init = await asyncio.to_thread(mv_stream.mux_init, v_prep["stream"], a_prep["stream"], total_dur)
+            else:
+                muxed_init = v_prep["clearInit"]
+
+            queue = []
+            for idx, seg in enumerate(v_prep["playlist"]["segments"]):
+                queue.append({"track": "video", "idx": idx, "seg": seg})
+            if a_prep is not None:
+                for idx, seg in enumerate(a_prep["playlist"]["segments"]):
+                    queue.append({"track": "audio", "idx": idx, "seg": seg})
+            queue.sort(key=lambda x: (x["seg"]["time"], 0 if x["track"] == "video" else 1))
+
+            v_only_codecs = [
+                c.strip() for c in str(v_meta.get("codecs") or "").split(",")
+                if c.strip() and not re.match(r"^(mp4a|ec-3|ec3|ac-3|ac-4|alac)", c.strip(), re.I)
+            ]
+            final_codecs_list = list(v_only_codecs)
+            if a_meta and a_meta.get("codec"):
+                final_codecs_list.append(a_meta["codec"])
+            final_codecs = ",".join(final_codecs_list) if final_codecs_list else str(v_meta.get("codecs") or "")
+
+            eff_bw = int(v_meta.get("avgBandwidth") or v_meta.get("bandwidth") or 8000000)
+            if (not max_bitrate and not max_height and not prefer_lowest_bitrate) or vid not in self.mv_metrics_cache:
+                self.mv_metrics_cache[vid] = {
+                    "width": v_meta["width"],
+                    "height": v_meta["height"],
+                    "bandwidth": eff_bw,
+                    "bitRate": max(1, int(round(eff_bw / 1000))),
+                    "codecs": final_codecs
+                }
+
+            session = {
+                "cacheKey": cache_key,
+                "songId": vid,
+                "video": v_prep,
+                "audio": a_prep,
+                "muxedInit": muxed_init,
+                "queue": queue,
+                "isMux": a_prep is not None,
+                "width": v_meta["width"],
+                "height": v_meta["height"],
+                "codecs": final_codecs,
+                "bandwidth": eff_bw,
+                "duration": total_dur
+            }
+            print(
+                f"🎬 [MV HLS] ID={vid} {v_meta['width']}x{v_meta['height']} ({final_codecs}) "
+                f"dur={total_dur:.1f}s v_segs={len(v_prep['playlist']['segments'])} "
+                f"a_segs={len(a_prep['playlist']['segments']) if a_prep else 0} "
+                f"keys={len(v_prep['keys'])}/{len(a_prep['keys']) if a_prep else 0}"
+            )
+            self.mv_session_cache[cache_key] = session
+            return session
+
+        task = asyncio.create_task(_build_session())
+        self._mv_session_inflight[cache_key] = task
+
+        def _cleanup(t, k=cache_key):
+            if self._mv_session_inflight.get(k) is t:
+                self._mv_session_inflight.pop(k, None)
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
+
+    async def decrypt_mv_hls_segment(self, session: dict, track_kind: str, seg_idx: int) -> bytes:
+        prep = session["video"] if track_kind == "video" else session.get("audio")
+        if not prep:
+            raise RuntimeError(f"MV 轨道不存在: {track_kind}")
+        segments = prep["playlist"]["segments"]
+        if seg_idx < 0 or seg_idx >= len(segments):
+            raise IndexError("segment index out of range")
+
+        seg_cache_key = f"{session.get('cacheKey', session['songId'])}:{track_kind}:{seg_idx}"
+        cached = self.mv_seg_cache.get(seg_cache_key)
+        if cached is not None:
+            return cached
+
+        existing = self._mv_seg_inflight.get(seg_cache_key)
+        if existing is not None and not existing.done():
+            return await asyncio.shield(existing)
+
+        async def _run_seg():
+            seg = segments[seg_idx]
+            client = self._get_mv_http_client()
+            raw_seg = await self._fetch_range_bytes(client, seg["url"], seg["start"], seg["end"])
+            kid_key = f"{seg['prKey']}|{seg['wvKey']}|{seg['fpKey']}"
+            aes_key = prep["keys"].get(kid_key)
+            dbg = f"ID={session['songId']} {track_kind}[{seg_idx}]" if seg_idx <= 2 else ""
+            clear_frag, _ = await asyncio.to_thread(
+                prep["stream"].fragment,
+                raw_seg,
+                aes_key,
+                False,
+                seg_idx + 1,
+                False,
+                dbg
+            )
+            self.mv_seg_cache[seg_cache_key] = clear_frag
+            return clear_frag
+
+        task = asyncio.create_task(_run_seg())
+        self._mv_seg_inflight[seg_cache_key] = task
+
+        def _cleanup_seg(t, k=seg_cache_key):
+            if self._mv_seg_inflight.get(k) is t:
+                self._mv_seg_inflight.pop(k, None)
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_cleanup_seg)
+        return await asyncio.shield(task)
+
+    def prefetch_mv_hls_segments(self, session: dict, track_kind: str, start_idx: int, count: int = 10):
+        prep = session["video"] if track_kind == "video" else session.get("audio")
+        if not prep:
+            return
+        total = len(prep["playlist"]["segments"])
+        end_idx = min(total, max(0, start_idx) + count)
+        for idx in range(max(0, start_idx), end_idx):
+            seg_cache_key = f"{session.get('cacheKey', session['songId'])}:{track_kind}:{idx}"
+            if seg_cache_key in self.mv_seg_cache or seg_cache_key in self._mv_seg_inflight:
+                continue
+
+            async def _bg_fetch(i=idx):
+                async with self._mv_prefetch_sem:
+                    await self.decrypt_mv_hls_segment(session, track_kind, i)
+
+            task = asyncio.create_task(_bg_fetch())
+
+            def _ignore_exc(t):
+                if not t.cancelled():
+                    try:
+                        t.exception()
+                    except Exception:
+                        pass
+
+            task.add_done_callback(_ignore_exc)
 
     async def get_stream_metadata(self, song_id: str, prefer_quality: str = "lossless", force_refresh: bool = False, is_video: bool = False):
         cache_key = f"{'mv_' if is_video else ''}{song_id}_{prefer_quality}"
@@ -5645,7 +7079,9 @@ class AppleStreamEngine:
                 self.get_aes_key,
                 track_info["adamId"],
                 track_info["keyUri"],
-                force_refresh
+                force_refresh,
+                track_info.get("keyIv"),
+                track_info.get("songId") or str(song_id)
             )
             if aes_pair is not None:
                 aes_key_hex = aes_pair[0].hex()
@@ -5667,6 +7103,11 @@ class AppleStreamEngine:
                     force_refresh
                 )
 
+        metrics = self.estimate_audio_metrics(
+            song_id,
+            {"durationInMillis": int(round(float(track_info.get("duration") or 0.0) * 1000))},
+            prefer_quality=prefer_quality
+        )
         return {
             "songId": str(song_id),
             "adamId": track_info["adamId"],
@@ -5674,8 +7115,10 @@ class AppleStreamEngine:
             "codecs": track_info.get("codecs", ""),
             "sampleRate": track_info.get("sampleRate", 0),
             "bitDepth": track_info.get("bitDepth", 0),
+            "channels": track_info.get("channels", metrics["channels"]),
+            "bitRate": metrics["bitRate"],
             "duration": track_info.get("duration", 0.0),
-            "size": track_info.get("size", 0),
+            "size": track_info.get("size") or metrics["size"],
             "keyUri": track_info.get("keyUri") or "",
             "template": template_json,
             "aesKey": aes_key_hex,
@@ -5695,6 +7138,7 @@ class AppleStreamEngine:
         if mu_token:
             headers["Media-User-Token"] = mu_token
             headers["Music-User-Token"] = mu_token
+            headers["x-apple-music-user-token"] = mu_token
         return headers
 
     async def get_mv_metadata(self, video_id: str, force_refresh: bool = False):
@@ -5706,15 +7150,20 @@ class AppleStreamEngine:
         headers = self._build_mv_webplayback_headers(mu_token)
         master_url = ""
 
-        async with self.api._build_worker_client(timeout=20.0) as client:
-            if mu_token:
-                try:
-                    resp = await client.post(
-                        "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/webPlayback",
-                        headers=headers,
-                        json={"salableAdamId": vid}
-                    )
-                    if resp.status_code == 200:
+        client = self.api._get_worker_client()
+        if mu_token:
+            endpoints = [
+                "https://play.music.apple.com/WebObjects/MZPlay.woa/wa/webPlayback",
+                "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/webPlayback"
+            ]
+            cc = str(self.api.storefront or "").upper()
+            payloads = [{"salableAdamId": vid, "countryCode": cc}, {"salableAdamId": vid}] if cc else [{"salableAdamId": vid}]
+            for ep in endpoints:
+                for pl in payloads:
+                    try:
+                        resp = await client.post(ep, headers=headers, json=pl)
+                        if resp.status_code != 200:
+                            continue
                         data = resp.json()
                         song_list = data.get("songList") or []
                         if song_list and isinstance(song_list[0], dict):
@@ -5722,28 +7171,305 @@ class AppleStreamEngine:
                             master_url = str(item.get("hls-playlist-url") or "").strip()
                             if not master_url:
                                 for asset in (item.get("assets") or []):
+                                    flavor = str(asset.get("flavor") or "").lower()
                                     cand_url = str(asset.get("URL") or "").strip()
-                                    if cand_url and ".m3u8" in cand_url:
+                                    if cand_url and ".m3u8" in cand_url and "preview" not in flavor and "preview" not in cand_url.lower():
                                         master_url = cand_url
                                         break
-                except Exception as e:
-                    print(f"⚠️ [MV Meta] webPlayback 请求失败 (ID={vid}): {e}")
+                        if master_url:
+                            break
+                    except Exception as e:
+                        print(f"⚠️ [MV Meta] webPlayback 请求失败 (ID={vid}): {e}")
+                if master_url:
+                    break
 
-            if not master_url:
-                master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, vid)
+        if not master_url:
+            master_url = await asyncio.to_thread(self.check_m3u8_from_wrapper, vid)
 
-            if not master_url:
-                raise RuntimeError(f"无法获取 MV {vid} 的 HLS Master 播放列表")
+        if not master_url:
+            raise RuntimeError(f"无法获取 MV {vid} 的 HLS Master 播放列表")
 
-            m_resp = await client.get(master_url, headers={"User-Agent": "Mozilla/5.0"})
-            m_resp.raise_for_status()
-            result = {
-                "songId": vid,
-                "masterUrl": master_url,
-                "masterBody": m_resp.text
+        m_resp = await client.get(master_url, headers={"User-Agent": "Mozilla/5.0"})
+        m_resp.raise_for_status()
+        highest = self._parse_mv_highest_quality(m_resp.text)
+        if highest:
+            self.mv_metrics_cache[vid] = highest
+        result = {
+            "songId": vid,
+            "masterUrl": master_url,
+            "masterBody": m_resp.text,
+            "highestQuality": highest
+        }
+        self.mv_meta_cache[vid] = result
+        return result
+
+    def _parse_mv_highest_quality(self, master_text: str) -> dict:
+        best = None
+        best_key = (-1, -1, -1)
+        for raw_line in (master_text or "").splitlines():
+            line = raw_line.strip()
+            if not line.startswith("#EXT-X-STREAM-INF:"):
+                continue
+            rm = re.search(r'RESOLUTION=(\d+)x(\d+)', line)
+            if not rm:
+                continue
+            width = int(rm.group(1))
+            height = int(rm.group(2))
+            abm = re.search(r'AVERAGE-BANDWIDTH=(\d+)', line)
+            bm = re.search(r'(?:^|,)\s*BANDWIDTH=(\d+)', line)
+            avg_bw = int(abm.group(1)) if abm else 0
+            peak_bw = int(bm.group(1)) if bm else 0
+            eff_bw = avg_bw or peak_bw
+            if eff_bw <= 0:
+                continue
+            cm = re.search(r'CODECS="([^"]+)"', line)
+            codecs = cm.group(1) if cm else ""
+            key = (width * height, eff_bw, peak_bw)
+            if key > best_key:
+                best_key = key
+                best = {
+                    "width": width,
+                    "height": height,
+                    "bandwidth": eff_bw,
+                    "avgBandwidth": avg_bw,
+                    "peakBandwidth": peak_bw,
+                    "bitRate": max(1, int(round(eff_bw / 1000))),
+                    "codecs": codecs
+                }
+        return best or {}
+
+    def _store_audio_metrics(self, song_id: str, prefer_quality: str, info: dict):
+        sid = str(song_id or "").strip()
+        if not sid or not isinstance(info, dict):
+            return
+        q = str(prefer_quality or STREAM_QUALITY).strip().lower()
+        codecs = str(info.get("codecs") or "").lower()
+        sr = int(info.get("sampleRate") or 0)
+        bd = int(info.get("bitDepth") or 0)
+        ch = int(info.get("channels") or (6 if codecs in ("ec-3", "ec3", "ac-4", "ac-3") else 2))
+        dur = float(info.get("duration") or 0.0)
+        size = int(info.get("size") or 0)
+        avg_bw = int(info.get("avgBandwidth") or 0)
+        peak_bw = int(info.get("bandwidth") or 0)
+        eff_bw = avg_bw or peak_bw
+        if size > 0 and dur > 0:
+            bit_rate = max(1, int(round(size * 8 / dur / 1000)))
+        elif eff_bw > 0:
+            bit_rate = max(1, int(round(eff_bw / 1000)))
+            if size <= 0 and dur > 0:
+                size = int(round(dur * eff_bw / 8))
+        elif codecs == "alac" and sr > 0 and bd > 0:
+            est_bps = sr * bd * ch * 0.68
+            bit_rate = max(1, int(round(est_bps / 1000)))
+            if size <= 0 and dur > 0:
+                size = int(round(dur * est_bps / 8))
+        else:
+            bit_rate = 0
+        entry = {
+            "codecs": codecs,
+            "sampleRate": sr,
+            "bitDepth": bd,
+            "channels": ch,
+            "duration": dur,
+            "size": size,
+            "bandwidth": peak_bw,
+            "avgBandwidth": avg_bw,
+            "bitRate": bit_rate
+        }
+        self.audio_metrics_cache[f"{sid}_{q}"] = entry
+        self.audio_metrics_cache[sid] = entry
+
+    def record_audio_file_size(self, song_id: str, prefer_quality: str, file_size: int, track_info: dict):
+        if not file_size or file_size <= 0:
+            return
+        merged = dict(track_info or {})
+        merged["size"] = int(file_size)
+        self._store_audio_metrics(song_id, prefer_quality, merged)
+
+    def estimate_audio_metrics(self, song_id: str, attr: dict = None, force_atmos: bool = False, prefer_quality: str = None) -> dict:
+        attr = attr or {}
+        sid = str(song_id or "").strip()
+        q = str(prefer_quality or STREAM_QUALITY).strip().lower()
+        dur_ms = int(attr.get("durationInMillis") or 0)
+        dur_sec = (dur_ms / 1000.0) if dur_ms > 0 else 0.0
+
+        cached = self.audio_metrics_cache.get(f"{sid}_{q}") or self.audio_metrics_cache.get(sid)
+        if not cached and sid:
+            tr = self.track_cache.get(f"{sid}_{q}")
+            if tr:
+                self._store_audio_metrics(sid, q, tr)
+                cached = self.audio_metrics_cache.get(f"{sid}_{q}")
+
+        if cached:
+            c_dur = float(cached.get("duration") or 0.0) or dur_sec
+            c_size = int(cached.get("size") or 0)
+            c_bw = int(cached.get("avgBandwidth") or cached.get("bandwidth") or 0)
+            c_br = int(cached.get("bitRate") or 0)
+            c_sr = int(cached.get("sampleRate") or 0)
+            c_bd = int(cached.get("bitDepth") or 0)
+            c_ch = int(cached.get("channels") or 2)
+            c_codec = str(cached.get("codecs") or "").lower()
+            if c_size <= 0 and c_dur > 0:
+                if c_bw > 0:
+                    c_size = int(round(c_dur * c_bw / 8))
+                elif c_br > 0:
+                    c_size = int(round(c_dur * c_br * 1000 / 8))
+                elif c_codec == "alac" and c_sr > 0 and c_bd > 0:
+                    c_size = int(round(c_dur * c_sr * c_bd * c_ch * 0.68 / 8))
+            if c_br <= 0:
+                if c_size > 0 and c_dur > 0:
+                    c_br = max(1, int(round(c_size * 8 / c_dur / 1000)))
+                elif c_bw > 0:
+                    c_br = max(1, int(round(c_bw / 1000)))
+                elif c_codec == "alac" and c_sr > 0 and c_bd > 0:
+                    c_br = max(1, int(round(c_sr * c_bd * c_ch * 0.68 / 1000)))
+            if c_br > 0:
+                return {
+                    "size": max(0, c_size),
+                    "bitRate": c_br,
+                    "sampleRate": c_sr or (48000 if c_codec in ("ec-3", "ec3", "ac-4", "ac-3") else 44100),
+                    "bitDepth": c_bd or 16,
+                    "channels": c_ch
+                }
+
+        traits = [str(t).lower() for t in (attr.get("audioTraits") or [])]
+        has_atmos = bool(force_atmos) or any("atmos" in t or "spatial" in t for t in traits)
+        has_hires = "hi-res-lossless" in traits
+        has_lossless = "lossless" in traits or has_hires
+
+        def pick_tier(target_q: str) -> str:
+            tq = str(target_q or "").strip().lower()
+            if tq == "atmos" and has_atmos:
+                return "atmos"
+            if tq == "hi-res-lossless" and has_hires:
+                return "hi-res-lossless"
+            if tq == "hi-res-lossless" and has_lossless:
+                return "lossless"
+            if tq == "lossless" and has_lossless:
+                return "lossless"
+            if tq in ("aac", "lossy-stereo"):
+                return "aac"
+            return ""
+
+        tier = pick_tier(q) or pick_tier(FALLBACK_QUALITY)
+        if not tier:
+            tier = "lossless" if has_lossless else "aac"
+
+        if tier == "atmos":
+            sr, bd, ch = 48000, 16, 6
+            est_bps = 768000
+        elif tier == "hi-res-lossless":
+            sr, bd, ch = 96000, 24, 2
+            est_bps = int(round(sr * bd * ch * 0.68))
+        elif tier == "lossless":
+            sr, bd, ch = 44100, 16, 2
+            est_bps = int(round(sr * bd * ch * 0.68))
+        else:
+            sr, bd, ch = 44100, 16, 2
+            est_bps = 256000
+
+        bit_rate = max(1, int(round(est_bps / 1000)))
+        size = int(round(dur_sec * est_bps / 8)) if dur_sec > 0 else 0
+        return {
+            "size": size,
+            "bitRate": bit_rate,
+            "sampleRate": sr,
+            "bitDepth": bd,
+            "channels": ch
+        }
+
+    async def ensure_audio_metrics(self, song_id: str, song_data: dict = None, prefer_quality: str = None):
+        sid = str(song_id or "").strip()
+        q = str(prefer_quality or STREAM_QUALITY).strip().lower()
+        if not sid:
+            return None
+        cached = self.audio_metrics_cache.get(f"{sid}_{q}")
+        if cached:
+            return cached
+        master_url = (song_data or {}).get("attributes", {}).get("extendedAssetUrls", {}).get("enhancedHls", "")
+        if not master_url:
+            return None
+        try:
+            client = self._get_audio_http_client()
+            m_resp = await client.get(master_url, timeout=5.0)
+            if m_resp.status_code != 200:
+                return None
+            picked = await self._parse_master_and_pick(m_resp.text, master_url, q, client, fetch_skd=False)
+            info = {
+                "codecs": picked.get("codecs", ""),
+                "sampleRate": picked.get("sampleRate", 0),
+                "bitDepth": picked.get("bitDepth", 0),
+                "bandwidth": picked.get("bandwidth", 0),
+                "avgBandwidth": picked.get("avgBandwidth", 0),
+                "channels": picked.get("channels", 2),
+                "duration": (int((song_data or {}).get("attributes", {}).get("durationInMillis") or 0) / 1000.0),
+                "size": 0
             }
-            self.mv_meta_cache[vid] = result
-            return result
+            try:
+                sub_resp = await client.get(picked["streamUrl"], timeout=5.0)
+                if sub_resp.status_code == 200:
+                    pl = self._parse_media_playlist(sub_resp.text, picked["streamUrl"], sid, "")
+                    if pl.get("size"):
+                        info["size"] = pl["size"]
+                    if pl.get("duration"):
+                        info["duration"] = pl["duration"]
+            except Exception:
+                pass
+            self._store_audio_metrics(sid, q, info)
+            return self.audio_metrics_cache.get(f"{sid}_{q}")
+        except Exception:
+            return None
+
+    def estimate_video_metrics(self, video_id: str, attr: dict = None) -> dict:
+        attr = attr or {}
+        vid = str(video_id or "").strip()
+        dur_ms = int(attr.get("durationInMillis") or 0)
+        dur_sec = (dur_ms / 1000.0) if dur_ms > 0 else 0.0
+
+        cached = self.mv_metrics_cache.get(vid)
+        if cached and cached.get("bandwidth", 0) > 0:
+            eff_bw = int(cached["bandwidth"])
+            bit_rate = max(1, int(round(eff_bw / 1000)))
+            size = int(round(dur_sec * eff_bw / 8)) if dur_sec > 0 else 0
+            return {
+                "size": size,
+                "bitRate": bit_rate,
+                "width": int(cached.get("width") or 0),
+                "height": int(cached.get("height") or 0)
+            }
+
+        has_4k = bool(attr.get("has4K"))
+        has_hdr = bool(attr.get("hasHDR"))
+        if has_4k and has_hdr:
+            width, height, est_bps = 3840, 2160, 20000000
+        elif has_4k:
+            width, height, est_bps = 3840, 2160, 15000000
+        elif has_hdr:
+            width, height, est_bps = 1920, 1080, 10000000
+        else:
+            width, height, est_bps = 1920, 1080, 8000000
+
+        bit_rate = max(1, int(round(est_bps / 1000)))
+        size = int(round(dur_sec * est_bps / 8)) if dur_sec > 0 else 0
+        return {
+            "size": size,
+            "bitRate": bit_rate,
+            "width": width,
+            "height": height
+        }
+
+    async def ensure_video_metrics(self, video_id: str):
+        vid = str(video_id or "").strip()
+        if not vid:
+            return None
+        cached = self.mv_metrics_cache.get(vid)
+        if cached:
+            return cached
+        try:
+            await asyncio.wait_for(self.get_mv_metadata(vid), timeout=6.0)
+            return self.mv_metrics_cache.get(vid)
+        except Exception:
+            return None
 
     async def acquire_mv_license(self, adam_id: str, uri: str, challenge: str):
         mu_token = await asyncio.to_thread(self.api._get_media_user_token, self.api.storefront)
@@ -5760,18 +7486,18 @@ class AppleStreamEngine:
             "user-initiated": True
         }
 
-        async with self.api._build_worker_client(timeout=20.0) as client:
-            resp = await client.post(
-                "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
-                headers=headers,
-                json=payload
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            lic = data.get("license")
-            if not lic:
-                raise RuntimeError(f"Apple 未返回有效 MV License: status={data.get('status')}")
-            return {"license": lic}
+        client = self.api._get_worker_client()
+        resp = await client.post(
+            "https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/acquireWebPlaybackLicense",
+            headers=headers,
+            json=payload
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        lic = data.get("license")
+        if not lic:
+            raise RuntimeError(f"Apple 未返回有效 MV License: status={data.get('status')}")
+        return {"license": lic}
 
 
 apple_api = AppleMusicAPI()
