@@ -885,6 +885,358 @@ class AppleMusicAPI:
     def format_artwork(self, url: str) -> str:
         return self._format_artwork(url)
 
+    def _hydrate_item_artists(self, item: dict, artists_map: dict):
+        if not isinstance(item, dict):
+            return
+        rels = item.get("relationships")
+        if not isinstance(rels, dict):
+            return
+        artists_data = (rels.get("artists") or {}).get("data")
+        if not isinstance(artists_data, list):
+            return
+        for ref in artists_data:
+            if not isinstance(ref, dict):
+                continue
+            aid = str(ref.get("id") or "").strip()
+            if not aid or aid == "0":
+                continue
+            ref_attr = ref.get("attributes")
+            name = str(ref_attr.get("name") or "").strip() if isinstance(ref_attr, dict) else ""
+            if not name and isinstance(artists_map, dict):
+                full_ar = artists_map.get(aid)
+                if isinstance(full_ar, dict):
+                    name = str((full_ar.get("attributes") or {}).get("name") or "").strip()
+                    if name:
+                        ref.setdefault("attributes", {})["name"] = name
+            if name:
+                self.artist_name_id_cache[name.lower()] = aid
+
+    def split_artist_names(self, artist_name: str) -> List[str]:
+        raw = str(artist_name or "").strip()
+        if not raw:
+            return []
+        parts = [p.strip() for p in re.split(r'\s*(?:&|,|，|、)\s*', raw) if p.strip()]
+        return parts or [raw]
+
+    def parse_artists(
+        self,
+        artist_name: str,
+        artists_data: Optional[list] = None,
+        fallback_artist_id: Optional[str] = None,
+        artist_url: str = ""
+    ) -> List[Dict[str, str]]:
+        raw_name = str(artist_name or "").strip()
+        named_rel = []
+        id_only_rel = []
+
+        for a in (artists_data or []):
+            if not isinstance(a, dict):
+                continue
+            aid = re.sub(r'^artist_', '', str(a.get("id") or "").strip())
+            aname = str((a.get("attributes") or {}).get("name") or "").strip()
+            if aid and aid != "0" and aname:
+                self.artist_name_id_cache[aname.lower()] = aid
+                named_rel.append({"id": f"artist_{aid}", "name": aname})
+            elif aid and aid != "0":
+                id_only_rel.append(aid)
+
+        if not named_rel and not id_only_rel:
+            fb_id = ""
+            if fallback_artist_id:
+                fb_str = str(fallback_artist_id).strip()
+                if not fb_str.startswith("artist_name_"):
+                    fb_id = re.sub(r'\D', '', fb_str)
+            if not fb_id and artist_url:
+                m = re.search(r'/artist/(?:[^/]+/)?(\d+)', str(artist_url))
+                if m:
+                    fb_id = m.group(1)
+            if fb_id and fb_id != "0":
+                id_only_rel.append(fb_id)
+
+        if not raw_name or raw_name in ("Unknown", "Unknown Artist"):
+            if named_rel:
+                return named_rel
+            if id_only_rel:
+                return [{"id": f"artist_{id_only_rel[0]}", "name": raw_name or "Unknown Artist"}]
+            return [{"id": "0", "name": raw_name or "Unknown Artist"}]
+
+        def _make_entry(name_str: str) -> Dict[str, str]:
+            cached_id = self.artist_name_id_cache.get(name_str.lower(), "")
+            if cached_id:
+                return {"id": f"artist_{cached_id}", "name": name_str}
+            return {"id": f"artist_name_{urllib.parse.quote(name_str)}", "name": name_str}
+
+        def _dedupe(items: List[Dict[str, str]]) -> List[Dict[str, str]]:
+            out = []
+            seen = set()
+            for it in items:
+                key = (it["id"], it["name"].lower())
+                if key not in seen:
+                    seen.add(key)
+                    out.append(it)
+            return out
+
+        if named_rel:
+            raw_lower = raw_name.lower()
+            occupied = [False] * len(raw_name)
+            matched_spans = []
+            sep_chars = set("&,，、")
+            sorted_rel = sorted(named_rel, key=lambda x: len(x["name"]), reverse=True)
+
+            for item in sorted_rel:
+                needle = item["name"].lower()
+                if not needle:
+                    continue
+                search_from = 0
+                while True:
+                    idx = raw_lower.find(needle, search_from)
+                    if idx == -1:
+                        break
+                    end = idx + len(needle)
+                    if not any(occupied[idx:end]):
+                        left_i = idx - 1
+                        while left_i >= 0 and raw_name[left_i].isspace():
+                            left_i -= 1
+                        right_i = end
+                        while right_i < len(raw_name) and raw_name[right_i].isspace():
+                            right_i += 1
+                        left_ok = left_i < 0 or raw_name[left_i] in sep_chars
+                        right_ok = right_i >= len(raw_name) or raw_name[right_i] in sep_chars
+                        if left_ok and right_ok:
+                            for p in range(idx, end):
+                                occupied[p] = True
+                            matched_spans.append((idx, end, item))
+                            break
+                    search_from = idx + 1
+
+            if matched_spans:
+                matched_spans.sort(key=lambda x: x[0])
+                result = []
+                cursor = 0
+                for start, end, item in matched_spans:
+                    gap = raw_name[cursor:start]
+                    for part in self.split_artist_names(gap):
+                        result.append(_make_entry(part))
+                    result.append(item)
+                    cursor = end
+                tail = raw_name[cursor:]
+                for part in self.split_artist_names(tail):
+                    result.append(_make_entry(part))
+                return _dedupe(result)
+
+            parts = self.split_artist_names(raw_name)
+            if len(parts) == len(named_rel):
+                paired = []
+                for part, rel_item in zip(parts, named_rel):
+                    rid = rel_item["id"].replace("artist_", "")
+                    if rid.isdigit():
+                        self.artist_name_id_cache[part.lower()] = rid
+                    paired.append({"id": rel_item["id"], "name": part})
+                return _dedupe(paired)
+            if len(named_rel) > 1:
+                return _dedupe(named_rel)
+
+        parts = self.split_artist_names(raw_name)
+        if len(parts) == 1:
+            if id_only_rel:
+                self.artist_name_id_cache[parts[0].lower()] = id_only_rel[0]
+                return [{"id": f"artist_{id_only_rel[0]}", "name": parts[0]}]
+            if named_rel:
+                rid = named_rel[0]["id"].replace("artist_", "")
+                if rid.isdigit():
+                    self.artist_name_id_cache[parts[0].lower()] = rid
+                return [{"id": named_rel[0]["id"], "name": parts[0]}]
+            return [_make_entry(parts[0])]
+
+        if len(parts) == len(id_only_rel):
+            paired = []
+            for part, rid in zip(parts, id_only_rel):
+                self.artist_name_id_cache[part.lower()] = rid
+                paired.append({"id": f"artist_{rid}", "name": part})
+            return _dedupe(paired)
+
+        used_ids = set()
+        resolved = []
+        for part in parts:
+            cid = self.artist_name_id_cache.get(part.lower(), "")
+            if cid:
+                used_ids.add(cid)
+            resolved.append([part, cid])
+
+        remaining_ids = [rid for rid in id_only_rel if rid not in used_ids]
+        rem_idx = 0
+        result = []
+        for part, cid in resolved:
+            if not cid and rem_idx < len(remaining_ids):
+                cid = remaining_ids[rem_idx]
+                rem_idx += 1
+                self.artist_name_id_cache[part.lower()] = cid
+            if cid:
+                result.append({"id": f"artist_{cid}", "name": part})
+            else:
+                result.append({"id": f"artist_name_{urllib.parse.quote(part)}", "name": part})
+        return _dedupe(result)
+
+    async def resolve_artist_id_by_name(self, artist_name: str) -> str:
+        clean_name = str(artist_name or "").strip()
+        if not clean_name or clean_name in ("Unknown", "Unknown Artist", "Various Artists", "群星"):
+            return ""
+        key = clean_name.lower()
+        if key in self.artist_name_id_cache:
+            return self.artist_name_id_cache[key]
+
+        async def _fetch():
+            if key in self.artist_name_id_cache:
+                return self.artist_name_id_cache[key]
+            try:
+                res = await self.search(clean_name, limit=5, types="artists")
+                candidates = res.get("artists") or []
+                if candidates:
+                    matched = next(
+                        (a for a in candidates if str((a.get("attributes") or {}).get("name") or "").strip().lower() == key),
+                        None
+                    )
+                    if not matched:
+                        top_name = str((candidates[0].get("attributes") or {}).get("name") or "").strip().lower()
+                        if SequenceMatcher(None, key, top_name).ratio() >= 0.8 or key in top_name or top_name in key:
+                            matched = candidates[0]
+                    if matched:
+                        rid = str(matched.get("id") or "").strip()
+                        if rid:
+                            self.artist_name_id_cache[key] = rid
+                            return rid
+            except Exception:
+                pass
+            self.artist_name_id_cache[key] = ""
+            return ""
+
+        return await self._dedupe(f"resolve_artist_id_{key}", _fetch)
+
+    async def enrich_artists_ids(self, items: Any, wait_timeout: float = 1.2, max_sync: int = 6):
+        pending = []
+
+        def _collect(obj):
+            if isinstance(obj, list):
+                for el in obj:
+                    _collect(el)
+            elif isinstance(obj, dict):
+                for field in ("artists", "albumArtists"):
+                    arr = obj.get(field)
+                    if isinstance(arr, list):
+                        for entry in arr:
+                            if isinstance(entry, dict) and str(entry.get("id", "")).startswith("artist_name_"):
+                                pending.append(entry)
+                parts = obj.get("participants")
+                if isinstance(parts, dict):
+                    for role_arr in parts.values():
+                        if isinstance(role_arr, list):
+                            for entry in role_arr:
+                                if isinstance(entry, dict) and str(entry.get("id", "")).startswith("artist_name_"):
+                                    pending.append(entry)
+                for sub_key in ("songs", "song", "album", "albums"):
+                    if sub_key in obj:
+                        _collect(obj[sub_key])
+
+        def _update(obj, name_to_id: Dict[str, str]):
+            if isinstance(obj, list):
+                for el in obj:
+                    _update(el, name_to_id)
+            elif isinstance(obj, dict):
+                for field in ("artists", "albumArtists"):
+                    arr = obj.get(field)
+                    if isinstance(arr, list):
+                        for entry in arr:
+                            if isinstance(entry, dict) and str(entry.get("id", "")).startswith("artist_name_"):
+                                rid = name_to_id.get(str(entry.get("name") or "").strip().lower())
+                                if rid:
+                                    entry["id"] = f"artist_{rid}"
+                parts = obj.get("participants")
+                if isinstance(parts, dict):
+                    for role_arr in parts.values():
+                        if isinstance(role_arr, list):
+                            for entry in role_arr:
+                                if isinstance(entry, dict) and str(entry.get("id", "")).startswith("artist_name_"):
+                                    rid = name_to_id.get(str(entry.get("name") or "").strip().lower())
+                                    if rid:
+                                        entry["id"] = f"artist_{rid}"
+                if isinstance(obj.get("artists"), list) and obj["artists"]:
+                    first_aid = obj["artists"][0].get("id")
+                    if first_aid and str(obj.get("artistId", "")).startswith("artist_name_"):
+                        obj["artistId"] = first_aid
+                    if first_aid and str(obj.get("artist_id", "")).startswith("artist_name_"):
+                        obj["artist_id"] = first_aid
+                if isinstance(obj.get("albumArtists"), list) and obj["albumArtists"]:
+                    first_aaid = obj["albumArtists"][0].get("id")
+                    if first_aaid and str(obj.get("albumArtistId", "")).startswith("artist_name_"):
+                        obj["albumArtistId"] = first_aaid
+                    if first_aaid and str(obj.get("album_artist_id", "")).startswith("artist_name_"):
+                        obj["album_artist_id"] = first_aaid
+                for sub_key in ("songs", "song", "album", "albums"):
+                    if sub_key in obj:
+                        _update(obj[sub_key], name_to_id)
+
+        _collect(items)
+        if not pending:
+            return
+
+        unique_names = list(dict.fromkeys(str(e.get("name") or "").strip() for e in pending if e.get("name")))
+        if not unique_names:
+            return
+
+        cached_map = {}
+        uncached_names = []
+        for n in unique_names:
+            k = n.lower()
+            if k in self.artist_name_id_cache:
+                if self.artist_name_id_cache[k]:
+                    cached_map[k] = self.artist_name_id_cache[k]
+            else:
+                uncached_names.append(n)
+
+        if cached_map:
+            _update(items, cached_map)
+
+        if not uncached_names:
+            return
+
+        async def _warm_names(names_list: List[str]):
+            sem = asyncio.Semaphore(3)
+            async def _one(name_str: str):
+                async with sem:
+                    return name_str, await self.resolve_artist_id_by_name(name_str)
+            return await asyncio.gather(*(_one(n) for n in names_list), return_exceptions=True)
+
+        def _spawn_bg(names_list: List[str]):
+            if not names_list:
+                return
+            t = asyncio.create_task(_warm_names(names_list[:20]))
+            def _done(task):
+                if not task.cancelled():
+                    try:
+                        task.exception()
+                    except Exception:
+                        pass
+            t.add_done_callback(_done)
+
+        if wait_timeout <= 0 or max_sync <= 0:
+            _spawn_bg(uncached_names)
+            return
+
+        sync_names = uncached_names[:max_sync]
+        bg_names = uncached_names[max_sync:]
+        _spawn_bg(bg_names)
+
+        try:
+            resolved_pairs = await asyncio.wait_for(_warm_names(sync_names), timeout=wait_timeout)
+            new_map = {}
+            for pair in resolved_pairs:
+                if isinstance(pair, tuple) and len(pair) == 2 and pair[1]:
+                    new_map[pair[0].lower()] = pair[1]
+            if new_map:
+                _update(items, new_map)
+        except Exception:
+            pass
+
     def _is_generic_apple_desc(self, text: str) -> bool:
         clean = re.sub(r'<[^>]+>', '', str(text or "")).strip()
         if not clean:
@@ -942,7 +1294,7 @@ class AppleMusicAPI:
             url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/songs/{song_id}?include=artists,albums,composers&extend=artists,composers,extendedAssetUrls"
             resp = await self._get_http_client().get(url, headers=self.headers, timeout=10.0)
             if resp.status_code != 200:
-                raise Exception("Song not found")
+                raise Exception(f"Song not found (HTTP {resp.status_code})")
             data = resp.json().get("data", [{}])[0]
             if data:
                 self.song_detail_cache[cache_key] = data
@@ -968,7 +1320,7 @@ class AppleMusicAPI:
                 if data:
                     self.album_detail_cache[cache_key] = data[0]
                     return data[0]
-            raise Exception("Album not found")
+            raise Exception(f"Album not found (HTTP {resp.status_code})")
 
         return await self._dedupe(f"album_detail_{cache_key}", _fetch)
 
@@ -1171,6 +1523,7 @@ class AppleMusicAPI:
             "art[url]": "f",
             "extend": "artistUrl",
             "format[resources]": "map",
+            "include[albums]": "artists",
             "include[songs]": "artists,composers",
             "limit": "20",
             "platform": "web"
@@ -1188,7 +1541,9 @@ class AppleMusicAPI:
                 if resp.status_code != 200:
                     break
                 payload = resp.json()
-                albums_map = payload.get("resources", {}).get("albums", {}) or {}
+                resources = payload.get("resources", {}) or {}
+                albums_map = resources.get("albums", {}) or {}
+                artists_map = resources.get("artists", {}) or {}
                 data_list = payload.get("data", []) or []
 
                 for ref in data_list:
@@ -1197,12 +1552,14 @@ class AppleMusicAPI:
                         continue
                     item = albums_map.get(aid) or (ref if ref.get("attributes") else None)
                     if item and item.get("attributes"):
+                        self._hydrate_item_artists(item, artists_map)
                         seen_ids.add(aid)
                         results.append(item)
 
                 for aid, item in albums_map.items():
                     aid_str = str(aid)
                     if aid_str not in seen_ids and item.get("attributes"):
+                        self._hydrate_item_artists(item, artists_map)
                         seen_ids.add(aid_str)
                         results.append(item)
 
@@ -1215,6 +1572,7 @@ class AppleMusicAPI:
                     q_dict["art[url]"] = "f"
                     q_dict["extend"] = "artistUrl"
                     q_dict["format[resources]"] = "map"
+                    q_dict["include[albums]"] = "artists"
                     q_dict["include[songs]"] = "artists,composers"
                     q_dict["limit"] = "25"
                     q_dict["platform"] = "web"
@@ -1352,7 +1710,7 @@ class AppleMusicAPI:
             if cache_key in self.artist_albums_cache:
                 return self.artist_albums_cache[cache_key]
             url = f"https://amp-api.music.apple.com/v1/catalog/{self.storefront}/artists/{artist_id}/albums"
-            params = {"limit": limit, "offset": offset}
+            params = {"limit": limit, "offset": offset, "include": "artists"}
             resp = await self._get_http_client().get(url, headers=self.headers, params=params, timeout=15.0)
             if resp.status_code != 200:
                 return []
@@ -3644,6 +4002,7 @@ class AppleMusicAPI:
                 items_out = []
                 seen_ids = set()
                 incomplete_albums = []
+                artists_map = {}
                 pages_fetched = 0
                 
                 fetch_url = f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/rooms/{room_id}?extend=offers%2CseoDescription%2CseoTitle&extend%5Balbums%5D=artistUrl&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount&format%5Bresources%5D=map&include%5Balbums%5D=artists%2Ccomposers&include%5Bsongs%5D=artists%2Ccomposers&l={lang}&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums"
@@ -3654,12 +4013,16 @@ class AppleMusicAPI:
                         if room_resp.status_code != 200: break
                         room_data = room_resp.json()
                         next_url = ""
+                        for arid, ar_obj in (room_data.get("resources", {}).get("artists") or {}).items():
+                            if isinstance(ar_obj, dict):
+                                artists_map[str(arid)] = ar_obj
 
                         def process_item(item, aid):
                             if aid not in seen_ids:
                                 seen_ids.add(aid)
                                 attr = item.get("attributes")
                                 if attr and attr.get("name"):
+                                    self._hydrate_item_artists(item, artists_map)
                                     items_out.append(item)
                                 else:
                                     incomplete_albums.append(aid)
@@ -3695,11 +4058,14 @@ class AppleMusicAPI:
                         print(f"[翻页抓取中断] {e}")
                         break
 
+                for al in items_out:
+                    self._hydrate_item_artists(al, artists_map)
+
                 if incomplete_albums:
                     for i in range(0, len(incomplete_albums), 100):
                         chunk = incomplete_albums[i:i+100]
                         ids_str = ",".join(chunk)
-                        batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={ids_str}&extend=editorialNotes"
+                        batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={ids_str}&include=artists&extend=editorialNotes"
                         try:
                             batch_resp = await client.get(batch_url, headers=self.headers)
                             if batch_resp.status_code == 200:
@@ -3800,6 +4166,7 @@ class AppleMusicAPI:
                 room_items = []
                 room_seen = set()
                 room_incomplete = []
+                room_artists_map = {}
                 seen_urls = set()
                 pages_fetched = 0
                 got_ok = False
@@ -3814,7 +4181,11 @@ class AppleMusicAPI:
                             break
                         got_ok = True
                         room_data = room_resp.json()
-                        albums_map = dict(room_data.get("resources", {}).get("albums", {}) or {})
+                        resources = room_data.get("resources", {}) or {}
+                        for arid, ar_obj in (resources.get("artists") or {}).items():
+                            if isinstance(ar_obj, dict):
+                                room_artists_map[str(arid)] = ar_obj
+                        albums_map = dict(resources.get("albums", {}) or {})
                         ordered_ids = []
                         contents_rel = {}
 
@@ -3889,6 +4260,9 @@ class AppleMusicAPI:
                     except Exception as e:
                         print(f"[Atmos翻页抓取中断] room={room_id}: {e}")
                         break
+
+                for al in room_items:
+                    self._hydrate_item_artists(al, room_artists_map)
 
                 if got_ok and (room_items or room_incomplete):
                     return sf, room_items, room_incomplete
@@ -4091,6 +4465,7 @@ class AppleMusicAPI:
                 playlists_map = {}
                 albums_map = {}
                 videos_map = {}
+                artists_map = {}
                 ordered_refs = []
                 seen_refs = set()
                 seen_urls = set()
@@ -4119,6 +4494,9 @@ class AppleMusicAPI:
                         for k, v in (resources.get("music-videos") or {}).items():
                             if isinstance(v, dict):
                                 videos_map[str(k)] = v
+                        for k, v in (resources.get("artists") or {}).items():
+                            if isinstance(v, dict):
+                                artists_map[str(k)] = v
 
                         contents_rel = {}
                         if pages_fetched == 0:
@@ -4343,6 +4721,7 @@ class AppleMusicAPI:
                             "roomPriority": priority,
                             "attributes": attr
                         }
+                        self._hydrate_item_artists(al, artists_map)
                         if (al.get("relationships") or {}).get("artists"):
                             slim_al["relationships"] = {"artists": al["relationships"]["artists"]}
                         room_entries.append(slim_al)
@@ -4820,6 +5199,11 @@ class AppleMusicAPI:
 
                     albums_map = dict(resources.get("albums", {}) or {})
                     videos_map = dict(resources.get("music-videos", {}) or {})
+                    artists_map = dict(resources.get("artists", {}) or {})
+                    for al_obj in albums_map.values():
+                        self._hydrate_item_artists(al_obj, artists_map)
+                    for mv_obj in videos_map.values():
+                        self._hydrate_item_artists(mv_obj, artists_map)
                     elements_map = resources.get("editorial-elements", {}) or {}
                     rooms_map = resources.get("rooms", {}) or {}
 
@@ -4949,7 +5333,11 @@ class AppleMusicAPI:
                         if rr.status_code != 200:
                             break
                         rd = rr.json()
-                        rmap = dict(rd.get("resources", {}).get(res_kind, {}) or {})
+                        r_res = rd.get("resources", {}) or {}
+                        r_artists_map = dict(r_res.get("artists", {}) or {})
+                        rmap = dict(r_res.get(res_kind, {}) or {})
+                        for r_obj_item in rmap.values():
+                            self._hydrate_item_artists(r_obj_item, r_artists_map)
                         r_ord = []
                         c_rel = {}
                         if pages == 0:
