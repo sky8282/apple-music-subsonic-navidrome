@@ -49,7 +49,8 @@
 3. Go 1.18+ (仅用于编译 Go 下载器核心，若已有对应架构的二进制文件则无需安装)
 4. 必须具备苹果解密环境（ latest 版的 wrapper 与 wrapper 管理器）
 * 此桥接服务使用：
-  * 解密后端：https://github.com/AMDL-Web/native-lite/releases/tag/runtime-f77ce37d9777
+  * Hiro 解密后端：https://github.com/SyngUp/Hiro
+  * Hiro 管理器：https://github.com/sky8282/Hiro-manager
   * 解密模块：https://github.com/SyngUp/Rinha
   * Atoms 可视化参考与使用：https://github.com/itouakirai/am-hook
   * mpv-E-AC-3 JOC ：https://github.com/sky8282/mpv-joc-build
