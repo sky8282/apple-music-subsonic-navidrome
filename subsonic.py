@@ -201,8 +201,9 @@ def build_subsonic_virtual_artists(query: str = None) -> list:
         })
     return res
 
-def map_apple_song(apple_song: dict, force_artist_name: str = None, force_artist_id: str = None, request: Request = None) -> dict:
+def map_apple_song(apple_song: dict, force_artist_name: str = None, force_artist_id: str = None, request: Request = None, album_artists: list = None, album_artist_name: str = None) -> dict:
     import hashlib
+    import urllib.parse
     attr = apple_song.get("attributes", {})
     rels = apple_song.get("relationships", {})
     song_id = str(apple_song.get("id", ""))
@@ -213,17 +214,34 @@ def map_apple_song(apple_song: dict, force_artist_name: str = None, force_artist
     pic_url = apple_api.format_artwork(raw_art_url)
     if pic_url: NAVIDROME_COVER_MAP[song_id] = pic_url
     
-    artist_name = force_artist_name or attr.get("artistName") or "Unknown Artist"
-    artist_id = "0"
+    artist_name = attr.get("artistName") or force_artist_name or "Unknown Artist"
     artists_data = rels.get("artists", {}).get("data", [])
-    
-    if force_artist_id:
-        artist_id = force_artist_id.replace("artist_", "")
-    elif artists_data:
-        artist_id = str(artists_data[0].get("id", "0"))
-                
-    import urllib.parse
-    formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else f"artist_name_{urllib.parse.quote(artist_name)}"
+    parsed_artists = apple_api.parse_artists(artist_name, artists_data, fallback_artist_id=force_artist_id)
+    formatted_artist_id = parsed_artists[0]["id"] if parsed_artists else "0"
+
+    if album_artists:
+        parsed_album_artists = [dict(a) for a in album_artists]
+        final_album_artist = album_artist_name or " & ".join(a["name"] for a in parsed_album_artists)
+    else:
+        rel_albums = rels.get("albums", {}).get("data", [])
+        if rel_albums and isinstance(rel_albums[0], dict):
+            rel_al_attr = rel_albums[0].get("attributes") or {}
+            rel_al_artists = (rel_albums[0].get("relationships") or {}).get("artists", {}).get("data", [])
+            if rel_al_attr.get("artistName") or rel_al_artists:
+                final_album_artist = rel_al_attr.get("artistName") or artist_name
+                parsed_album_artists = apple_api.parse_artists(
+                    final_album_artist,
+                    rel_al_artists,
+                    fallback_artist_id=formatted_artist_id,
+                    artist_url=rel_al_attr.get("artistUrl", "")
+                )
+            else:
+                final_album_artist = artist_name
+                parsed_album_artists = [dict(a) for a in parsed_artists]
+        else:
+            final_album_artist = artist_name
+            parsed_album_artists = [dict(a) for a in parsed_artists]
+    formatted_album_artist_id = parsed_album_artists[0]["id"] if parsed_album_artists else formatted_artist_id
 
     duration_sec = int(attr.get("durationInMillis", 0)) // 1000
     album_traits = []
@@ -261,9 +279,12 @@ def map_apple_song(apple_song: dict, force_artist_name: str = None, force_artist
         "album": attr.get("albumName") or "Unknown Album",
         "albumId": album_id, 
         "artist": artist_name, "artistId": formatted_artist_id,
-        "albumArtist": artist_name, "albumArtistId": formatted_artist_id, 
+        "albumArtist": final_album_artist, "albumArtistId": formatted_album_artist_id,
+        "displayArtist": artist_name, "displayAlbumArtist": final_album_artist,
+        "artists": [dict(a) for a in parsed_artists],
+        "albumArtists": [dict(a) for a in parsed_album_artists], 
         "track": int(attr.get("trackNumber", 1)), "discNumber": int(attr.get("discNumber", 1)), 
-        "coverArt": song_id, "duration": duration_sec,
+        "coverArt": song_id, "coverUrl": pic_url, "duration": duration_sec,
         "bitRate": audio_metrics["bitRate"],
         "samplingRate": audio_metrics["sampleRate"],
         "bitDepth": audio_metrics["bitDepth"],
@@ -341,9 +362,6 @@ def map_apple_song(apple_song: dict, force_artist_name: str = None, force_artist
             
         if attr.get("movementName"): res["movementName"] = str(attr.get("movementName"))
         if attr.get("movementNumber"): res["movementNumber"] = int(attr.get("movementNumber"))
-            
-        if artists_data:
-            res["artists"] = [{"id": f"artist_{a.get('id', '0')}", "name": a.get("attributes", {}).get("name", "Unknown")} for a in artists_data]
 
     return res
 
@@ -476,6 +494,17 @@ async def proxy_image(url: str, fallback_url: str, request: Request):
     target_url = url if (url and url.startswith("http")) else fallback_url
     if not target_url: return Response(status_code=404)
     target_url = target_url.replace("http://", "https://")
+    if not is_fallback and "mzstatic.com" in target_url:
+        raw_size = request.query_params.get("size")
+        if raw_size:
+            m_sz = re.search(r'\d+', str(raw_size))
+            if m_sz:
+                sz = min(max(int(m_sz.group(0)), 100), 1200)
+                target_url = re.sub(
+                    r'/\d+x\d+(?=[a-zA-Z0-9-]*\.(?:jpg|jpeg|png|webp)(?:\?|$))',
+                    f'/{sz}x{sz}',
+                    target_url
+                )
     cache_headers = (
         {"Cache-Control": "no-store, no-cache, must-revalidate"}
         if is_fallback else
@@ -900,23 +929,14 @@ async def get_album_list2(request: Request):
             pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
             if pic_url: NAVIDROME_COVER_MAP[al_id] = pic_url
             
-            artist_id = "0"
             rels = al.get("relationships", {})
-            if "artists" in rels and rels["artists"].get("data"):
-                artist_id = str(rels["artists"]["data"][0].get("id", "0"))
-            
-            if artist_id == "0":
-                artist_url = attr.get("artistUrl", "")
-                if artist_url:
-                    m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
-                    if m: artist_id = m.group(1)
-                    
             artist_name = attr.get("artistName", "Unknown")
-            
-            if artist_id == "0" and artist_name and artist_name != "Unknown":
-                formatted_artist_id = f"artist_name_{urllib.parse.quote(artist_name)}"
-            else:
-                formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else "0"
+            parsed_artists = apple_api.parse_artists(
+                artist_name,
+                rels.get("artists", {}).get("data", []),
+                artist_url=attr.get("artistUrl", "")
+            )
+            formatted_artist_id = parsed_artists[0]["id"] if parsed_artists else "0"
                 
             release_date = attr.get("releaseDate", "2024-01-01")
             year_val = 2024
@@ -937,13 +957,17 @@ async def get_album_list2(request: Request):
                     release_type = "single"
             
             subsonic_albums.append({
-                "id": al_id, "name": album_name, "artist": artist_name, 
-                "artistId": formatted_artist_id, 
+                "id": al_id, "name": album_name, "artist": artist_name,
+                "artistId": formatted_artist_id,
+                "displayArtist": artist_name,
+                "artists": [dict(a) for a in parsed_artists],
+                "albumArtists": [dict(a) for a in parsed_artists],
                 "coverArt": al_id, "songCount": track_count,
                 "created": f"{release_date}T00:00:00.000Z", "year": year_val, "releaseDate": release_date,
                 "releaseType": release_type
             })
-            
+
+        await apple_api.enrich_artists_ids(subsonic_albums, wait_timeout=0.0)
         return build_subsonic_response({
             "albumList2": {
                 "album": subsonic_albums,
@@ -1301,23 +1325,37 @@ async def get_songs_by_genre(request: Request):
         for idx, v in enumerate(videos_raw)
     ]
     mapped_all.extend(map_apple_song(s, request=request) for s in raw_songs)
-    return build_subsonic_response({"songsByGenre": {"song": mapped_all[offset:offset + count]}})
+    sliced_songs = mapped_all[offset:offset + count]
+    await apple_api.enrich_artists_ids(sliced_songs, wait_timeout=0.0)
+    return build_subsonic_response({"songsByGenre": {"song": sliced_songs}})
 
 @app.api_route("/rest/getCoverArt", methods=["GET", "POST"])
 @app.api_route("/rest/getCoverArt.view", methods=["GET", "POST"])
 async def get_cover_art(request: Request):
-    id_str = request.query_params.get("id")
+    return await resolve_cover_art(request)
+
+async def resolve_cover_art(request: Request, id_override: Optional[str] = None, hint_type: str = ""):
+    id_str = id_override or request.query_params.get("id")
     fallback_image = "https://music.apple.com/assets/favicon/favicon-180.png"
     if not id_str or id_str == "0": return await proxy_image(fallback_image, fallback_image, request)
 
-    if "-" in id_str and len(id_str) >= 32 and not id_str.startswith(("al-", "apple_pl_", "virtual_mv_")):
-        tracks = db.get_playlist_tracks(id_str)
+    if id_str in NAVIDROME_COVER_MAP:
+        return await proxy_image(NAVIDROME_COVER_MAP[id_str], fallback_image, request)
+
+    if hint_type == "playlist" or ("-" in id_str and len(id_str) >= 32 and not id_str.startswith(("al-", "apple_pl_", "virtual_mv_"))):
+        tracks = await run_in_threadpool(db.get_playlist_tracks, id_str)
         found_cover = False
         if tracks:
             for track in reversed(tracks):
+                c_url = str(track.get("coverUrl") or "")
                 cid = str(track.get("coverArt", "0"))
+                if c_url.startswith("http"):
+                    NAVIDROME_COVER_MAP[id_str] = c_url
+                    if cid and cid != "0":
+                        NAVIDROME_COVER_MAP[cid] = c_url
+                    return await proxy_image(c_url, fallback_image, request)
                 if cid and cid != "0" and cid != id_str:
-                    id_str = cid 
+                    id_str = cid
                     found_cover = True
                     break
         if not found_cover: return await proxy_image(fallback_image, fallback_image, request)
@@ -1433,31 +1471,45 @@ async def get_cover_art(request: Request):
         return await proxy_image(fallback_image, fallback_image, request)
 
     real_id = re.sub(r'\D', '', real_entity_id)
-    
+    if real_id and real_id in NAVIDROME_COVER_MAP and not (is_artist_prefix or "artist_" in id_str or "artist_" in real_entity_id):
+        pic_url = NAVIDROME_COVER_MAP[real_id]
+        NAVIDROME_COVER_MAP[id_str] = pic_url
+        return await proxy_image(pic_url, fallback_image, request)
+
     if real_id:
         try:
+            pic_url = ""
             if is_artist_prefix or "artist_" in id_str or "artist_" in real_entity_id:
                 art = await apple_api.get_artist_detail(real_id)
                 pic_url = art.get("attributes", {}).get("artwork", {}).get("url", "")
-            elif id_str.startswith("al-") or "album" in request.url.path:
+            elif hint_type == "album" or id_str.startswith("al-") or "album" in request.url.path:
                 al = await apple_api.get_album_detail(real_id)
                 pic_url = al.get("attributes", {}).get("artwork", {}).get("url", "")
             else:
-                song = await apple_api.get_song_detail(real_id)
-                pic_url = song.get("attributes", {}).get("artwork", {}).get("url", "")
-                if not pic_url:
-                    albums_rel = song.get("relationships", {}).get("albums", {}).get("data", [])
-                    if albums_rel:
-                        pic_url = albums_rel[0].get("attributes", {}).get("artwork", {}).get("url", "")
-                        if not pic_url and albums_rel[0].get("id"):
-                            al = await apple_api.get_album_detail(str(albums_rel[0]["id"]))
-                            pic_url = al.get("attributes", {}).get("artwork", {}).get("url", "")
+                try:
+                    song = await apple_api.get_song_detail(real_id)
+                    pic_url = song.get("attributes", {}).get("artwork", {}).get("url", "")
+                    if not pic_url:
+                        albums_rel = song.get("relationships", {}).get("albums", {}).get("data", [])
+                        if albums_rel:
+                            pic_url = albums_rel[0].get("attributes", {}).get("artwork", {}).get("url", "")
+                            if not pic_url and albums_rel[0].get("id"):
+                                al = await apple_api.get_album_detail(str(albums_rel[0]["id"]))
+                                pic_url = al.get("attributes", {}).get("artwork", {}).get("url", "")
+                except Exception:
+                    if hint_type != "song":
+                        al = await apple_api.get_album_detail(real_id)
+                        pic_url = al.get("attributes", {}).get("artwork", {}).get("url", "")
 
             pic_url = apple_api.format_artwork(pic_url)
             if pic_url:
                 NAVIDROME_COVER_MAP[id_str] = pic_url
+                NAVIDROME_COVER_MAP[real_entity_id] = pic_url
+                if not (is_artist_prefix or "artist_" in id_str or "artist_" in real_entity_id):
+                    NAVIDROME_COVER_MAP[real_id] = pic_url
                 return await proxy_image(pic_url, fallback_image, request)
-        except: pass
+        except Exception:
+            pass
 
     return await proxy_image(fallback_image, fallback_image, request)
 
@@ -1509,7 +1561,9 @@ async def get_song(request: Request):
         if not real_id: return build_subsonic_response(error={"code": 10, "message": "Invalid ID."})
         song_data = await apple_api.get_song_detail(real_id)
         await stream_engine.ensure_audio_metrics(real_id, song_data)
-        return build_subsonic_response({"song": map_apple_song(song_data, request=request)})
+        mapped_song = map_apple_song(song_data, request=request)
+        await apple_api.enrich_artists_ids(mapped_song)
+        return build_subsonic_response({"song": mapped_song})
     except Exception as e: 
         return build_subsonic_response(error={"code": 0, "message": str(e)})
 
@@ -2498,21 +2552,14 @@ async def search3(request: Request):
                 pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
                 NAVIDROME_COVER_MAP[al_id] = pic_url
                 
-                artist_id = "0"
                 rels = al.get("relationships", {})
-                if "artists" in rels and rels["artists"].get("data"):
-                    artist_id = str(rels["artists"]["data"][0].get("id", "0"))
-                if artist_id == "0":
-                    artist_url = attr.get("artistUrl", "")
-                    if artist_url:
-                        m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
-                        if m: artist_id = m.group(1)
-                
                 artist_name = attr.get("artistName", "Unknown")
-                if artist_id == "0" and artist_name and artist_name != "Unknown":
-                    formatted_artist_id = f"artist_name_{urllib.parse.quote(artist_name)}"
-                else:
-                    formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else "0"
+                parsed_artists = apple_api.parse_artists(
+                    artist_name,
+                    rels.get("artists", {}).get("data", []),
+                    artist_url=attr.get("artistUrl", "")
+                )
+                formatted_artist_id = parsed_artists[0]["id"] if parsed_artists else "0"
                 
                 album_name = attr.get("name", "Unknown")
                 track_count = attr.get("trackCount", 1)
@@ -2535,8 +2582,11 @@ async def search3(request: Request):
                 search_result["album"].append({
                     "id": al_id, "name": album_name,
                     "artist": artist_name, "artistId": formatted_artist_id,
+                    "displayArtist": artist_name,
+                    "artists": [dict(a) for a in parsed_artists],
+                    "albumArtists": [dict(a) for a in parsed_artists],
                     "coverArt": al_id, "songCount": track_count,
-                    "duration": 0, "created": f"{release_date}T00:00:00.000Z", 
+                    "duration": 0, "created": f"{release_date}T00:00:00.000Z",
                     "year": year_val,
                     "releaseType": release_type
                 })
@@ -2560,6 +2610,8 @@ async def search3(request: Request):
                     "albumCount": 1 
                 })
 
+        await apple_api.enrich_artists_ids(search_result["song"], wait_timeout=0.0)
+        await apple_api.enrich_artists_ids(search_result["album"], wait_timeout=0.0)
         return build_subsonic_response({"searchResult3": search_result, "searchResult2": search_result})
         
     except Exception as e: 
@@ -2716,30 +2768,26 @@ async def get_album_and_dir(request: Request):
         
         album_data = await apple_api.get_album_detail(real_id)
         attr = album_data.get("attributes", {})
-        tracks_data = album_data.get("relationships", {}).get("tracks", {}).get("data", [])
-        
-        songs = [map_apple_song(s, request=request) for s in tracks_data]
-        artist_name = attr.get("artistName", "Unknown")
-        
-        artist_id = "0"
         rels = album_data.get("relationships", {})
-        if "artists" in rels and rels["artists"].get("data"):
-            artist_id = str(rels["artists"]["data"][0].get("id", "0"))
-        if artist_id == "0":
-            artist_url = attr.get("artistUrl", "")
-            if artist_url:
-                m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
-                if m: artist_id = m.group(1)
-                
-        if artist_id == "0" and artist_name and artist_name != "Unknown":
-            formatted_artist_id = f"artist_name_{urllib.parse.quote(artist_name)}"
-        else:
-            formatted_artist_id = f"artist_{artist_id}" if artist_id != "0" else "0"
-        
+        tracks_data = rels.get("tracks", {}).get("data", [])
+
+        artist_name = attr.get("artistName", "Unknown")
+        parsed_artists = apple_api.parse_artists(
+            artist_name,
+            rels.get("artists", {}).get("data", []),
+            artist_url=attr.get("artistUrl", "")
+        )
+        formatted_artist_id = parsed_artists[0]["id"] if parsed_artists else "0"
+
+        songs = [
+            map_apple_song(s, request=request, album_artists=parsed_artists, album_artist_name=artist_name)
+            for s in tracks_data
+        ]
+
         album_name = attr.get("name", "Unknown")
         track_count = attr.get("trackCount", len(songs))
         is_single = attr.get("isSingle", False)
-        
+
         release_type = "album"
         if " - EP" in album_name or album_name.endswith(" EP"):
             release_type = "ep"
@@ -2748,12 +2796,22 @@ async def get_album_and_dir(request: Request):
                 release_type = "ep"
             else:
                 release_type = "single"
-                
-        if "getMusicDirectory" in request.url.path: 
+
+        if "getMusicDirectory" in request.url.path:
+            await apple_api.enrich_artists_ids(songs)
             return build_subsonic_response({"directory": {"id": id_str, "parent": "1", "name": album_name, "child": songs}})
-            
+
         album_desc = await apple_api.get_album_description(real_id, album_data)
-        album_node = {"id": id_str, "name": album_name, "artist": artist_name, "artistId": formatted_artist_id, "songCount": len(songs), "coverArt": id_str, "comment": album_desc, "song": songs, "releaseType": release_type}
+        album_node = {
+            "id": id_str, "name": album_name,
+            "artist": artist_name, "artistId": formatted_artist_id,
+            "displayArtist": artist_name,
+            "artists": [dict(a) for a in parsed_artists],
+            "albumArtists": [dict(a) for a in parsed_artists],
+            "songCount": len(songs), "coverArt": id_str,
+            "comment": album_desc, "song": songs, "releaseType": release_type
+        }
+        await apple_api.enrich_artists_ids(album_node)
         return build_subsonic_response({"album": album_node})
     except Exception as e: 
         return Response(status_code=503)
@@ -2786,21 +2844,14 @@ async def get_artist(request: Request):
             pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
             if pic_url:
                 NAVIDROME_COVER_MAP[al_id] = pic_url
-            al_artist_id = "0"
             rels = al.get("relationships", {})
-            if "artists" in rels and rels["artists"].get("data"):
-                al_artist_id = str(rels["artists"]["data"][0].get("id", "0"))
-            if al_artist_id == "0":
-                artist_url = attr.get("artistUrl", "")
-                if artist_url:
-                    m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
-                    if m:
-                        al_artist_id = m.group(1)
             al_artist_name = attr.get("artistName", "Unknown")
-            if al_artist_id == "0" and al_artist_name and al_artist_name != "Unknown":
-                formatted_artist_id = f"artist_name_{urllib.parse.quote(al_artist_name)}"
-            else:
-                formatted_artist_id = f"artist_{al_artist_id}" if al_artist_id != "0" else "0"
+            parsed_artists = apple_api.parse_artists(
+                al_artist_name,
+                rels.get("artists", {}).get("data", []),
+                artist_url=attr.get("artistUrl", "")
+            )
+            formatted_artist_id = parsed_artists[0]["id"] if parsed_artists else "0"
             al_name = attr.get("name", "Unknown")
             track_count = attr.get("trackCount", 1)
             is_single = attr.get("isSingle", False)
@@ -2817,12 +2868,16 @@ async def get_artist(request: Request):
             subsonic_albums.append({
                 "id": al_id, "name": al_name,
                 "artist": al_artist_name, "artistId": formatted_artist_id,
+                "displayArtist": al_artist_name,
+                "artists": [dict(a) for a in parsed_artists],
+                "albumArtists": [dict(a) for a in parsed_artists],
                 "coverArt": al_id, "songCount": track_count,
                 "created": f"{release_date}T00:00:00.000Z",
                 "year": year_val,
                 "releaseDate": release_date,
                 "releaseType": release_type
             })
+        await apple_api.enrich_artists_ids(subsonic_albums, wait_timeout=0.0)
         display_name = f"相似专辑 - {album_name}" if album_name else "相似专辑"
         return build_subsonic_response({
             "artist": {
@@ -2845,21 +2900,15 @@ async def get_artist(request: Request):
             al_artist_name = attr.get("artistName", v_meta["name"])
             if v_meta["type"] == "mv" and al.get("type") in ("mv_playlist", "mv_room_videos"):
                 formatted_artist_id = v_meta["id"]
+                parsed_artists = [{"id": v_meta["id"], "name": al_artist_name}]
             else:
-                al_artist_id = "0"
                 rels = al.get("relationships", {})
-                if "artists" in rels and rels["artists"].get("data"):
-                    al_artist_id = str(rels["artists"]["data"][0].get("id", "0"))
-                if al_artist_id == "0":
-                    artist_url = attr.get("artistUrl", "")
-                    if artist_url:
-                        m = re.search(r'/artist/(?:[^/]+/)?(\d+)', artist_url)
-                        if m:
-                            al_artist_id = m.group(1)
-                if al_artist_id == "0" and al_artist_name and al_artist_name != "Unknown":
-                    formatted_artist_id = f"artist_name_{urllib.parse.quote(al_artist_name)}"
-                else:
-                    formatted_artist_id = f"artist_{al_artist_id}" if al_artist_id != "0" else v_meta["id"]
+                parsed_artists = apple_api.parse_artists(
+                    al_artist_name,
+                    rels.get("artists", {}).get("data", []),
+                    artist_url=attr.get("artistUrl", "")
+                )
+                formatted_artist_id = parsed_artists[0]["id"] if parsed_artists and parsed_artists[0]["id"] != "0" else v_meta["id"]
             al_name = attr.get("name", "Unknown")
             track_count = attr.get("trackCount", 1)
             is_single = attr.get("isSingle", False)
@@ -2876,12 +2925,16 @@ async def get_artist(request: Request):
             subsonic_albums.append({
                 "id": al_id, "name": al_name,
                 "artist": al_artist_name, "artistId": formatted_artist_id,
+                "displayArtist": al_artist_name,
+                "artists": [dict(a) for a in parsed_artists],
+                "albumArtists": [dict(a) for a in parsed_artists],
                 "coverArt": al_id, "songCount": track_count,
                 "created": f"{release_date}T00:00:00.000Z",
                 "year": year_val,
                 "releaseDate": release_date,
                 "releaseType": release_type
             })
+        await apple_api.enrich_artists_ids(subsonic_albums, wait_timeout=0.0)
         await get_virtual_artist_cover(v_meta["id"])
         return build_subsonic_response({
             "artist": {
@@ -2954,16 +3007,29 @@ async def get_artist(request: Request):
                 year_val = int(str(release_date)[:4])
             except: pass
 
+            al_artist_name = attr.get("artistName") or artist_name
+            parsed_artists = apple_api.parse_artists(
+                al_artist_name,
+                al.get("relationships", {}).get("artists", {}).get("data", []),
+                fallback_artist_id=artist_cache_key,
+                artist_url=attr.get("artistUrl", "")
+            )
+            al_formatted_artist_id = parsed_artists[0]["id"] if parsed_artists else artist_cache_key
+
             subsonic_albums.append({
                 "id": al_id, "name": album_name,
-                "artist": artist_name, "artistId": artist_cache_key,
-                "coverArt": al_id, "songCount": track_count, 
+                "artist": al_artist_name, "artistId": al_formatted_artist_id,
+                "displayArtist": al_artist_name,
+                "artists": [dict(a) for a in parsed_artists],
+                "albumArtists": [dict(a) for a in parsed_artists],
+                "coverArt": al_id, "songCount": track_count,
                 "created": f"{release_date}T00:00:00.000Z",
                 "year": year_val,
                 "releaseDate": release_date,
                 "releaseType": release_type
             })
 
+        await apple_api.enrich_artists_ids(subsonic_albums, wait_timeout=0.0)
         return build_subsonic_response({
             "artist": {
                 "id": artist_cache_key, "name": artist_name, 
@@ -3586,6 +3652,7 @@ async def get_top_songs(request: Request):
             apple_api.artist_name_id_cache[target_lower] = real_id
         raw_songs = await apple_api.get_artist_top_songs(real_id, limit=count)
         mapped_songs = [map_apple_song(s, request=request) for s in raw_songs[:count]]
+        await apple_api.enrich_artists_ids(mapped_songs, wait_timeout=0.0)
         return build_subsonic_response({"topSongs": {"song": mapped_songs}})
     except Exception:
         return build_subsonic_response({"topSongs": {"song": []}})
@@ -3659,6 +3726,7 @@ async def get_similar_songs_all(request: Request):
                     raw_songs = await apple_api.get_artist_top_songs(real_ctx_artist, limit=count)
 
         mapped_songs = [map_apple_song(s, request=request) for s in raw_songs[:count]]
+        await apple_api.enrich_artists_ids(mapped_songs, wait_timeout=0.0)
         return build_subsonic_response({resp_key: {"song": mapped_songs}})
     except Exception:
         return build_subsonic_response({resp_key: {"song": []}})
