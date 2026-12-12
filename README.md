@@ -10,7 +10,7 @@
 ✨ 功能特性
 1. 播放体验：模拟 Subsonic / Navidrome 接口协议，适配第三方音乐客户端。
 
-2. 实时流媒体解密：从 wrapper 获取密钥后 Feishin 内部流式解密 ，非 Feishin 的播放器下载回本地临时文件夹后转发。
+2. 实时流媒体解密：从后端获取密钥后 Feishin 内部流式解密 ，非 Feishin 的播放器本地边下载边流式转发。
 
 3. 元数据：采用 AMP-API + 网页脱壳爬虫 双引擎架构，抓取（US/CN区）歌手简介、封面及相关艺人。
 
@@ -75,13 +75,13 @@ Feishin
 ├── main.py                   # 桥接服务启动入口
 ├── subsonic.py               # Subsonic 核心路由
 ├── navidrome.py              # Navidrome 协议路由
+├── mv_stream.py              # 视频解密核心
 ├── apple_music_api.py        # 苹果 API 等功能核心
 ├── database.py               # 播放列表等 SQLite 数据库
 ├── fm.py                     # 获取 last.fm 的 session_key 
 ├── requirements.txt          # 项目依赖清单
 ├── user.txt                  # 用户鉴权账密配置，格式必须为: 账号:密码
 ├── data_cache.json           # 专辑数据缓存文件
-├── temp_cache/               # 音频临时存放目录，3分钟后自动删除以保持服务器硬盘空间
 └── config.yaml               # 填入 Apple Music 会员的 Media-User-Token 与网易云 MUSIC_U
 ```
 ### 1. 安装 Python 依赖：
@@ -115,11 +115,6 @@ fm.py 里填入 api_key 和 api_secret
 注意：执行步骤按提示操作
 last.fm 需要在config.ymal里填入 3 个 key
 ```
-
-## 🧭 注意事项
-### 1. 目录读写权限：
-临时缓存 (./temp_cache)：程序会在运行目录下自动创建该文件夹用于存放下载的音频文件。<br>请确保运行此脚本的用户具有对当前目录的读写权限，否则流媒体转发将报 500 错误。
-
 ## ⚠️ 免责声明
 ### 1. 本项目仅供学习、研究和代码技术交流使用。
 ### 2. 严禁将本项目用于任何商业用途或大规模公开服务。
