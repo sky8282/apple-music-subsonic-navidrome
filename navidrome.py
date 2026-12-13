@@ -36,35 +36,47 @@ from subsonic import (
 def apply_starred_status(data, current_user: str):
     user_stars = GLOBAL_STARRED_CACHE.get(current_user, {})
     user_ratings = GLOBAL_RATING_CACHE.get(current_user, {})
-    
+
     def _inject(obj):
         if isinstance(obj, dict):
-            raw_id = str(obj.get("id", ""))
+            raw_id = str(obj.get("id", "") or "").strip()
             if raw_id:
-                clean_id = raw_id.replace("nav_", "").replace("vido_", "").replace("video_", "").replace("mv_", "")
-                super_clean = clean_id.split('_ctx_')[0] if '_ctx_' in clean_id else clean_id
-                super_clean = super_clean.replace("artist_name_", "").replace("artist_", "")
+                base_id = raw_id.split("_ctx_")[0] if "_ctx_" in raw_id else raw_id
+                clean_id = base_id.replace("nav_", "").replace("vido_", "").replace("video_", "").replace("mv_", "")
+                super_clean = clean_id.replace("artist_name_", "").replace("artist_", "")
                 super_clean = re.sub(r'\D', '', super_clean)
-                
-                if raw_id in user_stars or clean_id in user_stars or super_clean in user_stars:
-                    obj["starred"] = True
+
+                candidates = [raw_id, base_id, clean_id]
+                if super_clean:
+                    candidates.append(super_clean)
+                    if raw_id.startswith("artist_"):
+                        candidates.append(f"artist_{super_clean}")
+
+                is_starred = any(cid in user_stars for cid in candidates if cid)
+                obj["starred"] = is_starred
+                if is_starred:
                     obj["starredAt"] = "2026-01-01T00:00:00.000Z"
                     obj["starred_at"] = "2026-01-01T00:00:00.000Z"
-                
-                rating = user_ratings.get(raw_id) or user_ratings.get(clean_id) or user_ratings.get(super_clean)
-                if rating is not None:
-                    obj["userRating"] = rating
-                    obj["rating"] = rating
-                    
+
+                rating = 0
+                for cid in candidates:
+                    if cid and cid in user_ratings and user_ratings[cid] is not None:
+                        rating = int(user_ratings[cid])
+                        break
+                obj["userRating"] = rating
+                obj["rating"] = rating
+
             for key in ["albums", "songs", "song", "album", "artist", "similarArtist", "similarArtists"]:
                 if key in obj:
                     if isinstance(obj[key], list):
-                        for sub in obj[key]: _inject(sub)
+                        for sub in obj[key]:
+                            _inject(sub)
                     elif isinstance(obj[key], dict):
                         _inject(obj[key])
 
     if isinstance(data, list):
-        for item in data: _inject(item)
+        for item in data:
+            _inject(item)
     elif isinstance(data, dict):
         _inject(data)
 
@@ -124,14 +136,18 @@ async def nav_login(request: Request):
         return Response(content=json.dumps({"error": "Unauthorized"}), status_code=401, media_type="application/json")
 
     jwt_token = generate_nav_jwt(username)
+    salt = hashlib.md5(f"{username}:{time.time()}".encode("utf-8")).hexdigest()[:6]
+    subsonic_token = hashlib.md5((password + salt).encode("utf-8")).hexdigest()
 
     return {
         "id": username,
-        "username": username, 
+        "username": username,
         "name": username,
-        "email": f"{username}@apple.local", 
-        "isAdmin": True, 
-        "token": jwt_token
+        "email": f"{username}@apple.local",
+        "isAdmin": True,
+        "token": jwt_token,
+        "subsonicSalt": salt,
+        "subsonicToken": subsonic_token
     }
 
 @router.get("/genre")
@@ -179,47 +195,56 @@ def is_atmos_traits(traits) -> bool:
     return any("atmos" in str(t).lower() or "spatial" in str(t).lower() for t in traits)
 
 def map_nav_album(al: dict, force_artist_name: str = None, force_artist_id: str = None) -> dict:
-    attr = al.get("attributes", {})
-    rels = al.get("relationships", {})
-    real_al_id = str(al.get("id", "0"))
+    attr = al.get("attributes") or {}
+    rels = al.get("relationships") or {}
+    real_al_id = str(al.get("id") or "0")
 
-    artist_name = attr.get("artistName") or force_artist_name or "Unknown Artist"
+    artist_name = str(attr.get("artistName") or force_artist_name or "Unknown Artist")
     parsed_artists = apple_api.parse_artists(
         artist_name,
-        rels.get("artists", {}).get("data", []),
+        (rels.get("artists") or {}).get("data") or [],
         fallback_artist_id=force_artist_id,
-        artist_url=attr.get("artistUrl", "")
+        artist_url=attr.get("artistUrl") or ""
     )
     formatted_artist_id = parsed_artists[0]["id"] if parsed_artists else "0"
 
     ctx_artist_id = force_artist_id.replace("artist_", "") if force_artist_id else ""
     final_id = f"{real_al_id}_ctx_{ctx_artist_id}" if force_artist_id and ctx_artist_id and ctx_artist_id != "0" else real_al_id
-    
-    composer_name = attr.get("composerName") or ""
+
+    composer_name = str(attr.get("composerName") or "")
     composer_id = ""
-    composers_rel = rels.get("composers", {}).get("data", [])
+    composers_rel = (rels.get("composers") or {}).get("data") or []
     if composers_rel:
-        c_real_id = str(composers_rel[0].get("id", ""))
-        if c_real_id: composer_id = f"artist_{c_real_id}"
-        if not composer_name: composer_name = composers_rel[0].get("attributes", {}).get("name", "")
+        c_real_id = str(composers_rel[0].get("id") or "")
+        if c_real_id:
+            composer_id = f"artist_{c_real_id}"
+        if not composer_name:
+            composer_name = str((composers_rel[0].get("attributes") or {}).get("name") or "")
 
-    pic_url = apple_api.format_artwork(attr.get("artwork", {}).get("url", ""))
-    if pic_url: 
+    pic_url = apple_api.format_artwork((attr.get("artwork") or {}).get("url") or "")
+    if pic_url:
         NAVIDROME_COVER_MAP[real_al_id] = pic_url
-        if force_artist_id: NAVIDROME_COVER_MAP[final_id] = pic_url
+        if force_artist_id:
+            NAVIDROME_COVER_MAP[final_id] = pic_url
 
-    release_date = attr.get("releaseDate", "2024-01-01")
+    release_date = str(attr.get("releaseDate") or "2024-01-01")[:10]
+    if len(release_date) < 4:
+        release_date = "2024-01-01"
     year_val = 2024
-    try: year_val = int(release_date[:4])
-    except: pass
+    try:
+        year_val = int(release_date[:4])
+    except Exception:
+        pass
     created_val = f"{release_date}T00:00:00Z"
-    
-    genre_names = attr.get("genreNames")
-    if not genre_names:
-        genre_names = ["Apple Music"]
+
+    genre_names = attr.get("genreNames") or ["Apple Music"]
+    album_name = str(attr.get("name") or "Unknown Album")
+    track_count = int(attr.get("trackCount") or 1)
+    ed_notes = attr.get("editorialNotes") or {}
+    desc_text = str(ed_notes.get("standard") or ed_notes.get("short") or "") if isinstance(ed_notes, dict) else str(ed_notes)
 
     res = {
-        "id": final_id, "name": attr.get("name", "Unknown Album"), "title": attr.get("name", "Unknown Album"),
+        "id": final_id, "name": album_name, "title": album_name,
         "artist": artist_name, "artistId": formatted_artist_id,
         "artist_id": formatted_artist_id,
         "albumArtist": artist_name, "albumArtistId": formatted_artist_id,
@@ -235,25 +260,23 @@ def map_nav_album(al: dict, force_artist_name: str = None, force_artist_id: str 
         "composerId": composer_id,
         "composer_id": composer_id,
         "coverArt": real_al_id, "cover_art": real_al_id,
-        "songCount": attr.get("trackCount", 1), "song_count": attr.get("trackCount", 1),
-        "description": attr.get("editorialNotes", {}).get("standard", ""), 
-        "comment": attr.get("editorialNotes", {}).get("standard", ""),      
+        "songCount": track_count, "song_count": track_count,
+        "description": desc_text,
+        "comment": desc_text,
         "isDir": True, "year": year_val, "minYear": year_val, "maxYear": year_val,
+        "originalYear": year_val, "date": release_date, "originalDate": release_date,
         "created": created_val, "createdAt": created_val, "created_at": created_val,
-        "updatedAt": created_val, "updated_at": created_val, 
-        "playDate": created_val, "play_date": created_val, "releaseDate": release_date,   
-        "genre": genre_names[0], "plays": 0, "playCount": 0, "play_count": 0, "duration": 0        
+        "updatedAt": created_val, "updated_at": created_val,
+        "playDate": created_val, "play_date": created_val, "releaseDate": release_date,
+        "genre": genre_names[0], "plays": 0, "playCount": 0, "play_count": 0, "duration": 0
     }
-    
+
     res["genres"] = [{"id": apple_api.resolve_genre_id(g), "name": g} for g in genre_names]
     res["tags"] = {
         "disctotal": ["1"],
         "genre": genre_names
     }
-    
-    album_name = attr.get("name", "")
-    track_count = attr.get("trackCount", 1)
-    
+
     if " - EP" in album_name or album_name.endswith(" EP"):
         res["tags"]["releasetype"] = ["ep"]
         res["releaseType"] = "ep"
@@ -267,12 +290,13 @@ def map_nav_album(al: dict, force_artist_name: str = None, force_artist_id: str 
     else:
         res["tags"]["releasetype"] = ["album"]
         res["releaseType"] = "album"
-        
-    if "hi-res-lossless" in attr.get("audioTraits", []):
+
+    audio_traits = attr.get("audioTraits") or []
+    if "hi-res-lossless" in audio_traits:
         res["isHiRes"] = True
         res["hires"] = True
 
-    if is_atmos_traits(attr.get("audioTraits", [])):
+    if is_atmos_traits(audio_traits):
         res["codec"] = "atmos"
         
     if attr.get("contentRating") == "explicit":
@@ -871,17 +895,34 @@ async def nav_get_albums(
         else:
             if apple_api._genres_mem is None:
                 await apple_api.get_genres()
-            classical_albums = await apple_api.get_top_100_albums()
+            classical_albums = list(await apple_api.get_top_100_albums())
+            if _sort:
+                rev = str(_order).upper() != "ASC"
+                try:
+                    if _sort in ("release_date", "releaseDate", "max_year", "year", "original_date", "recently_added"):
+                        classical_albums.sort(
+                            key=lambda x: str((x.get("attributes") or {}).get("releaseDate") or "1970"),
+                            reverse=rev
+                        )
+                    elif _sort in ("name", "title"):
+                        classical_albums.sort(
+                            key=lambda x: str((x.get("attributes") or {}).get("name") or "").lower(),
+                            reverse=(str(_order).upper() == "DESC")
+                        )
+                except Exception:
+                    pass
             total_len = len(classical_albums)
-            
+
             end_idx = _end if _end > 0 else total_len
             sliced_items = classical_albums[_start:end_idx]
-            for al in sliced_items: albums.append(map_nav_album(al))
+            for al in sliced_items:
+                albums.append(map_nav_album(al))
             await apple_api.enrich_artists_ids(albums, wait_timeout=0.0)
             apply_starred_status(albums, current_user)
             return create_list_response(albums, total_len, _start)
-            
+
     except Exception as e:
+        print(f"[Navidrome] nav_get_albums 异常: {e}")
         return create_list_response([], 0, _start)
 
 @router.get("/album/{id}")
