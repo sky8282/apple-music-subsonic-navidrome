@@ -710,23 +710,23 @@ class AppleMusicAPI:
         if isinstance(data, list) and (key.startswith("top_albums_") or key.startswith("atmos_albums_")):
             slim_data = []
             for item in data:
-                attr = item.get("attributes", {})
+                attr = item.get("attributes") or {}
                 slim_item = {
                     "id": item.get("id"),
                     "type": item.get("type"),
                     "attributes": {
-                        "name": attr.get("name"),
-                        "artistName": attr.get("artistName"),
-                        "artistUrl": attr.get("artistUrl"),
-                        "artwork": attr.get("artwork"),
-                        "releaseDate": attr.get("releaseDate"),
-                        "trackCount": attr.get("trackCount"),
-                        "editorialNotes": attr.get("editorialNotes", {}),
-                        "contentRating": attr.get("contentRating"),
-                        "audioTraits": attr.get("audioTraits", []),
-                        "genreNames": attr.get("genreNames", []),
-                        "isSingle": attr.get("isSingle", False),
-                        "upc": attr.get("upc")
+                        "name": attr.get("name") or "",
+                        "artistName": attr.get("artistName") or "",
+                        "artistUrl": attr.get("artistUrl") or "",
+                        "artwork": attr.get("artwork") or {},
+                        "releaseDate": attr.get("releaseDate") or "",
+                        "trackCount": attr.get("trackCount") or 1,
+                        "editorialNotes": attr.get("editorialNotes") or {},
+                        "contentRating": attr.get("contentRating") or "",
+                        "audioTraits": attr.get("audioTraits") or [],
+                        "genreNames": attr.get("genreNames") or [],
+                        "isSingle": bool(attr.get("isSingle", False)),
+                        "upc": attr.get("upc") or ""
                     }
                 }
                 
@@ -977,7 +977,14 @@ class AppleMusicAPI:
             return out
 
         if named_rel:
-            raw_lower = raw_name.lower()
+            lower_chars = []
+            lower_to_raw = []
+            for raw_idx, ch in enumerate(raw_name):
+                lc = ch.lower()
+                lower_chars.append(lc)
+                lower_to_raw.extend([raw_idx] * len(lc))
+            raw_lower = "".join(lower_chars)
+            lower_to_raw.append(len(raw_name))
             occupied = [False] * len(raw_name)
             matched_spans = []
             sep_chars = set("&,，、")
@@ -993,19 +1000,27 @@ class AppleMusicAPI:
                     if idx == -1:
                         break
                     end = idx + len(needle)
-                    if not any(occupied[idx:end]):
-                        left_i = idx - 1
+                    if (
+                        (idx > 0 and lower_to_raw[idx] == lower_to_raw[idx - 1])
+                        or (end < len(raw_lower) and lower_to_raw[end] == lower_to_raw[end - 1])
+                    ):
+                        search_from = idx + 1
+                        continue
+                    raw_start = lower_to_raw[idx]
+                    raw_end = lower_to_raw[end]
+                    if raw_start < raw_end and not any(occupied[raw_start:raw_end]):
+                        left_i = raw_start - 1
                         while left_i >= 0 and raw_name[left_i].isspace():
                             left_i -= 1
-                        right_i = end
+                        right_i = raw_end
                         while right_i < len(raw_name) and raw_name[right_i].isspace():
                             right_i += 1
                         left_ok = left_i < 0 or raw_name[left_i] in sep_chars
                         right_ok = right_i >= len(raw_name) or raw_name[right_i] in sep_chars
                         if left_ok and right_ok:
-                            for p in range(idx, end):
+                            for p in range(raw_start, raw_end):
                                 occupied[p] = True
-                            matched_spans.append((idx, end, item))
+                            matched_spans.append((raw_start, raw_end, item))
                             break
                     search_from = idx + 1
 
@@ -3933,7 +3948,7 @@ class AppleMusicAPI:
     _top_albums_lock = asyncio.Lock()
 
     async def get_top_100_albums(self) -> list:
-        cache_key = f"top_albums_v2_{self.storefront}"
+        cache_key = f"top_albums_v3_{self.storefront}"
         
         cached_data = await self._read_file_cache(cache_key, 43200)
         if cached_data:
@@ -3949,185 +3964,355 @@ class AppleMusicAPI:
 
     async def _fetch_top_100_albums_uncached(self, cache_key: str) -> list:
         sf = self.storefront
-        groupings_url = f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/groupings?extend=artistUrl%2CeditorialArtwork%2CplainEditorialNotes&extend%5Bstation-events%5D=editorialVideo&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount&fields%5Bartists%5D=name%2Curl%2Cartwork%2CeditorialArtwork%2CgenreNames%2CplainEditorialNotes&format%5Bresources%5D=map&include%5Balbums%5D=artists&include%5Bmusic-videos%5D=artists&include%5Bsongs%5D=artists&include%5Bstations%5D=events%2Cradio-show&name=music&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums&tabs=nonsubscriber"
-        
+        default_lang = self._lang_param_for(sf).split(",")[0]
         client = self._get_http_client()
-        if True:
-            try:
-                resp = await client.get(groupings_url, headers=self.headers)
-                if resp.status_code != 200: return []
-                data = resp.json()
+        try:
+            base_qs = (
+                f"art%5Burl%5D=c%2Cf&extend=artistUrl%2CeditorialArtwork%2CplainEditorialNotes"
+                f"&extend%5Bstation-events%5D=editorialVideo"
+                f"&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2CeditorialNotes%2CgenreNames%2CisSingle%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount%2Cupc"
+                f"&fields%5Bartists%5D=name%2Curl%2Cartwork%2CeditorialArtwork%2CgenreNames%2CplainEditorialNotes"
+                f"&format%5Bresources%5D=map"
+                f"&include%5Balbums%5D=artists"
+                f"&include%5Beditorial-elements%5D=children%2Ccontents%2Croom"
+                f"&include%5Bmusic-videos%5D=artists&include%5Bsongs%5D=artists"
+                f"&include%5Bstations%5D=events%2Cradio-show"
+                f"&l={default_lang}&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums"
+            )
+            candidate_urls = [
+                f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/groupings?{base_qs}&name=music",
+                f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/groupings?{base_qs}&name=music&tabs=nonsubscriber",
+                f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/groupings?{base_qs}&name=new",
+            ]
 
-                best_score = -1
-                room_id = ""
-                lang = ""
+            best_score = -1
+            room_id = ""
+            lang = default_lang
+            fallback_album_ids = []
+            grouping_albums_map = {}
+            grouping_artists_map = {}
 
-                def search_elements(val):
-                    nonlocal best_score, room_id, lang
-                    if isinstance(val, dict):
-                        if val.get("type") == "editorial-elements":
-                            el_id = val.get("id")
-                            if el_id:
-                                score = 0
-                                current_lang = ""
-                                attr = val.get("attributes", {})
-                                
-                                if str(attr.get("editorialElementKind", "")) == "326": score += 500
-                                if "albums" in attr.get("resourceTypes", []): score += 300
-                                
-                                name = attr.get("name", "").lower()
-                                if name in ["本周新发行", "新发行"]: score += 10000
-                                elif "本周新发行" in name: score += 5000
-                                elif "dj" in name or "混音" in name: score -= 1000
-                                elif "新" in name: score += 100
-                                elif any(kw in name for kw in ["new", "latest", "release"]): score += 200
-                                
-                                href = val.get("href", "")
-                                if "?l=" in href:
-                                    current_lang = href.split("?l=")[1].split("&")[0]
+            def score_candidate(name_raw: str, attr: dict) -> int:
+                score = 0
+                if str(attr.get("editorialElementKind") or "") == "326":
+                    score += 500
+                res_types = attr.get("resourceTypes") or []
+                if "albums" in res_types:
+                    score += 300
+                name = str(name_raw or "").strip().lower()
+                if any(bad in name for bad in ("dj", "混音", "mix", "歌单", "playlist", "电台", "radio", "video", "mv", "视频")):
+                    return -5000
+                if name in ("本周新发行", "最新发行", "新发行", "最新专辑", "latest releases", "new releases"):
+                    score += 10000
+                elif any(kw in name for kw in ("本周新发行", "最新发行", "新发行", "最新专辑", "latest release", "new release")):
+                    score += 5000
+                elif "新" in name or any(kw in name for kw in ("new", "latest", "release")):
+                    score += 200
+                return score
 
-                                if score > best_score and score > 0:
-                                    best_score = score
-                                    room_id = el_id
-                                    lang = current_lang
-                        for v in val.values(): search_elements(v)
-                    elif isinstance(val, list):
-                        for item in val: search_elements(item)
+            for g_url in candidate_urls:
+                try:
+                    resp = await client.get(g_url, headers=self.headers)
+                    if resp.status_code != 200:
+                        continue
+                    data = resp.json()
+                except Exception:
+                    continue
 
-                search_elements(data)
-                
-                if not lang: lang = "zh-Hans-CN"
-                if not room_id: return []
+                resources = data.get("resources") or {}
+                cur_albums_map = dict(resources.get("albums") or {})
+                cur_artists_map = dict(resources.get("artists") or {})
+                rooms_map = resources.get("rooms") or {}
+                elements_map = resources.get("editorial-elements") or {}
 
-                items_out = []
-                seen_ids = set()
-                incomplete_albums = []
-                artists_map = {}
+                def consider_node(node: dict, fallback_id: str = ""):
+                    nonlocal best_score, room_id, lang, fallback_album_ids, grouping_albums_map, grouping_artists_map
+                    if not isinstance(node, dict):
+                        return
+                    ntype = node.get("type")
+                    if ntype not in ("editorial-elements", "rooms"):
+                        return
+                    nid = str(node.get("id") or fallback_id or "").strip()
+                    if not nid:
+                        return
+                    attr = node.get("attributes") or {}
+                    rels = node.get("relationships") or {}
+                    notes = attr.get("editorialNotes") or attr.get("plainEditorialNotes") or {}
+                    title_text = (
+                        attr.get("name")
+                        or attr.get("title")
+                        or (notes.get("name") if isinstance(notes, dict) else "")
+                        or ""
+                    )
+                    sc = score_candidate(title_text, attr)
+                    if sc <= 0:
+                        return
+                    target_rid = ""
+                    if ntype == "rooms":
+                        target_rid = nid
+                    else:
+                        room_refs = (rels.get("room") or {}).get("data") or []
+                        if room_refs and isinstance(room_refs[0], dict) and room_refs[0].get("id"):
+                            target_rid = str(room_refs[0]["id"])
+                        elif nid in rooms_map:
+                            target_rid = nid
+                        else:
+                            target_rid = nid
+                    direct_ids = [
+                        str(ref["id"])
+                        for ref in ((rels.get("contents") or {}).get("data") or [])
+                        if isinstance(ref, dict) and ref.get("type") == "albums" and ref.get("id")
+                    ]
+                    cur_lang = default_lang
+                    href = str(node.get("href") or "")
+                    if "?l=" in href:
+                        cur_lang = href.split("?l=")[1].split("&")[0] or default_lang
+                    if sc > best_score:
+                        best_score = sc
+                        room_id = target_rid
+                        lang = cur_lang
+                        fallback_album_ids = direct_ids
+                        grouping_albums_map = cur_albums_map
+                        grouping_artists_map = cur_artists_map
+
+                for eid, el in elements_map.items():
+                    consider_node(el, str(eid))
+                for rid, robj in rooms_map.items():
+                    consider_node(robj, str(rid))
+
+                if best_score < 5000:
+                    def walk_fallback(val):
+                        if isinstance(val, dict):
+                            consider_node(val)
+                            for v in val.values():
+                                walk_fallback(v)
+                        elif isinstance(val, list):
+                            for it in val:
+                                walk_fallback(it)
+                    walk_fallback(data)
+
+                if best_score >= 5000:
+                    break
+
+            items_out = []
+            seen_ids = set()
+            incomplete_albums = []
+            artists_map = dict(grouping_artists_map)
+
+            if room_id:
+                fetch_url = (
+                    f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/rooms/{room_id}"
+                    f"?art%5Burl%5D=c%2Cf&extend=offers%2CseoDescription%2CseoTitle"
+                    f"&extend%5Balbums%5D=artistUrl"
+                    f"&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2CeditorialNotes%2CgenreNames%2CisSingle%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount%2Cupc"
+                    f"&format%5Bresources%5D=map&include%5Balbums%5D=artists%2Ccomposers"
+                    f"&include%5Bsongs%5D=artists%2Ccomposers&l={lang}"
+                    f"&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums"
+                )
+                seen_urls = set()
                 pages_fetched = 0
-                
-                fetch_url = f"https://amp-api-edge.music.apple.com/v1/editorial/{sf}/rooms/{room_id}?extend=offers%2CseoDescription%2CseoTitle&extend%5Balbums%5D=artistUrl&fields%5Balbums%5D=artistName%2CartistUrl%2Cartwork%2CaudioTraits%2CcontentRating%2CeditorialArtwork%2CplainEditorialNotes%2Cname%2CplayParams%2CreleaseDate%2Curl%2CtrackCount&format%5Bresources%5D=map&include%5Balbums%5D=artists%2Ccomposers&include%5Bsongs%5D=artists%2Ccomposers&l={lang}&omit%5Bresource%3Aartists%5D=autos&platform=web&relate%5Bsongs%5D=albums"
-                
+
                 while fetch_url and pages_fetched < 10:
+                    if fetch_url in seen_urls:
+                        break
+                    seen_urls.add(fetch_url)
                     try:
                         room_resp = await client.get(fetch_url, headers=self.headers)
-                        if room_resp.status_code != 200: break
+                        if room_resp.status_code != 200:
+                            break
                         room_data = room_resp.json()
-                        next_url = ""
-                        for arid, ar_obj in (room_data.get("resources", {}).get("artists") or {}).items():
+                        resources = room_data.get("resources") or {}
+                        for arid, ar_obj in (resources.get("artists") or {}).items():
                             if isinstance(ar_obj, dict):
                                 artists_map[str(arid)] = ar_obj
 
-                        def process_item(item, aid):
-                            if aid not in seen_ids:
-                                seen_ids.add(aid)
-                                attr = item.get("attributes")
-                                if attr and attr.get("name"):
-                                    self._hydrate_item_artists(item, artists_map)
-                                    items_out.append(item)
-                                else:
-                                    incomplete_albums.append(aid)
-
-                        def parse_items(source):
-                            if isinstance(source, dict):
-                                for aid, item in source.items(): process_item(item, aid)
-                            elif isinstance(source, list):
-                                for item in source:
-                                    if item.get("type") == "albums":
-                                        aid = item.get("id")
-                                        if aid: process_item(item, aid)
-
-                        parse_items(room_data.get("resources", {}).get("albums"))
-                        parse_items(room_data.get("data"))
-                        parse_items(room_data.get("included"))
+                        albums_map = dict(resources.get("albums") or {})
+                        ordered_ids = []
+                        contents_rel = {}
 
                         if pages_fetched == 0:
-                            try:
-                                next_url = room_data["data"][0]["relationships"]["contents"]["links"]["related"]
-                            except (KeyError, IndexError, TypeError):
+                            r_map = resources.get("rooms") or {}
+                            r_obj = r_map.get(room_id) or (next(iter(r_map.values()), {}) if r_map else {})
+                            contents_rel = (r_obj.get("relationships") or {}).get("contents") or {}
+                            for ref in (contents_rel.get("data") or []):
+                                if isinstance(ref, dict) and ref.get("type") == "albums" and ref.get("id"):
+                                    ordered_ids.append(str(ref["id"]))
+
+                        for ref in (room_data.get("data") or []):
+                            if isinstance(ref, dict) and ref.get("type") == "albums" and ref.get("id"):
+                                aid = str(ref["id"])
+                                ordered_ids.append(aid)
+                                if ref.get("attributes") and aid not in albums_map:
+                                    albums_map[aid] = ref
+
+                        for inc in (room_data.get("included") or []):
+                            if isinstance(inc, dict) and inc.get("type") == "albums" and inc.get("id") and inc.get("attributes"):
+                                albums_map.setdefault(str(inc["id"]), inc)
+
+                        for aid in ordered_ids:
+                            if aid in seen_ids:
+                                continue
+                            seen_ids.add(aid)
+                            item = albums_map.get(aid)
+                            if item and (item.get("attributes") or {}).get("name"):
+                                self._hydrate_item_artists(item, artists_map)
+                                items_out.append(item)
+                            else:
+                                incomplete_albums.append(aid)
+
+                        for aid, item in albums_map.items():
+                            aid_str = str(aid)
+                            if aid_str in seen_ids:
+                                continue
+                            if isinstance(item, dict) and (item.get("attributes") or {}).get("name"):
+                                seen_ids.add(aid_str)
+                                self._hydrate_item_artists(item, artists_map)
+                                items_out.append(item)
+
+                        next_url = ""
+                        if pages_fetched == 0:
+                            next_url = contents_rel.get("next") or (contents_rel.get("links") or {}).get("next") or ""
+                            if not next_url:
+                                try:
+                                    d0_contents = room_data["data"][0]["relationships"]["contents"]
+                                    next_url = (
+                                        d0_contents.get("next")
+                                        or (d0_contents.get("links") or {}).get("next")
+                                        or (d0_contents.get("links") or {}).get("related")
+                                        or ""
+                                    )
+                                except (KeyError, IndexError, TypeError):
+                                    pass
+                            if not next_url:
+                                next_url = room_data.get("next") or (room_data.get("links") or {}).get("next") or ""
+                            if not next_url and not items_out and not incomplete_albums:
                                 next_url = f"/v1/editorial/{sf}/rooms/{room_id}/contents?l={lang}&offset=0"
                         else:
-                            next_url = room_data.get("next") or room_data.get("links", {}).get("next", "")
+                            next_url = room_data.get("next") or (room_data.get("links") or {}).get("next") or ""
 
                         if next_url:
-                            fetch_url = next_url if next_url.startswith("http") else f"https://amp-api-edge.music.apple.com{next_url}"
+                            next_full = next_url if next_url.startswith("http") else f"https://amp-api-edge.music.apple.com{next_url}"
+                            parsed = urllib.parse.urlsplit(next_full)
+                            q_dict = dict(urllib.parse.parse_qsl(parsed.query))
+                            q_dict["l"] = lang
+                            q_dict["art[url]"] = "f"
+                            q_dict["format[resources]"] = "map"
+                            q_dict["platform"] = "web"
+                            q_dict["extend[albums]"] = "artistUrl"
+                            q_dict["include[albums]"] = "artists,composers"
+                            fetch_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(q_dict), ""))
                         else:
                             fetch_url = ""
-                            
+
                         pages_fetched += 1
                     except Exception as e:
                         print(f"[翻页抓取中断] {e}")
                         break
 
-                for al in items_out:
-                    self._hydrate_item_artists(al, artists_map)
-
-                if incomplete_albums:
-                    for i in range(0, len(incomplete_albums), 100):
-                        chunk = incomplete_albums[i:i+100]
-                        ids_str = ",".join(chunk)
-                        batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={ids_str}&include=artists&extend=editorialNotes"
-                        try:
-                            batch_resp = await client.get(batch_url, headers=self.headers)
-                            if batch_resp.status_code == 200:
-                                batch_data = batch_resp.json()
-                                for item in batch_data.get("data", []):
-                                    if item.get("id"): items_out.append(item)
-                        except Exception:
-                            continue
-
-                missing_traits_map = {
-                    str(al.get("id")): al
-                    for al in items_out
-                    if al.get("id") and not al.get("attributes", {}).get("audioTraits")
-                }
-                if missing_traits_map:
-                    missing_ids = list(missing_traits_map.keys())
-                    for i in range(0, len(missing_ids), 50):
-                        chunk = missing_ids[i:i+50]
-                        ids_str = ",".join(chunk)
-                        batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={ids_str}"
-                        try:
-                            batch_resp = await client.get(batch_url, headers=self.headers)
-                            if batch_resp.status_code == 200:
-                                for item in batch_resp.json().get("data", []):
-                                    aid = str(item.get("id", ""))
-                                    if aid in missing_traits_map:
-                                        item_attr = item.get("attributes", {})
-                                        target_attr = missing_traits_map[aid].setdefault("attributes", {})
-                                        if item_attr.get("audioTraits"):
-                                            target_attr["audioTraits"] = item_attr["audioTraits"]
-                                        if item_attr.get("contentRating") and not target_attr.get("contentRating"):
-                                            target_attr["contentRating"] = item_attr["contentRating"]
-                        except Exception:
-                            continue
-
-                for al in items_out:
-                    attr = al.setdefault("attributes", {})
-                    artwork = attr.get("artwork")
-                    
-                    if not artwork or not isinstance(artwork, dict) or not artwork.get("url"):
-                        ed_art = attr.get("editorialArtwork", {})
-                        found_cover = False
-                        for k, v in ed_art.items():
-                            if isinstance(v, dict) and v.get("url"):
-                                attr["artwork"] = v
-                                found_cover = True
-                                break
-                        if not found_cover:
-                            attr["artwork"] = {"url": ""} 
+            if not items_out and not incomplete_albums and fallback_album_ids:
+                for aid in fallback_album_ids:
+                    if aid in seen_ids:
+                        continue
+                    seen_ids.add(aid)
+                    item = grouping_albums_map.get(aid)
+                    if item and (item.get("attributes") or {}).get("name"):
+                        self._hydrate_item_artists(item, artists_map)
+                        items_out.append(item)
                     else:
-                        attr["artwork"] = artwork
-                        
-                items_out.sort(key=lambda x: x.get("attributes", {}).get("releaseDate", "1970"), reverse=True)
-                
-                if items_out:
-                    await self._write_file_cache(cache_key, items_out)
-                
-                return items_out
+                        incomplete_albums.append(aid)
 
-            except Exception as e:
-                print(f"[主页推荐] 获取真实数据失败: {e}")
-                
+            if not items_out and not incomplete_albums:
+                try:
+                    chart_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/charts"
+                    chart_resp = await client.get(
+                        chart_url,
+                        headers=self.headers,
+                        params={"types": "albums", "limit": "50", "include": "artists", "l": default_lang}
+                    )
+                    if chart_resp.status_code == 200:
+                        charts = (chart_resp.json().get("results") or {}).get("albums") or []
+                        for ch in charts:
+                            for item in (ch.get("data") or []):
+                                aid = str(item.get("id") or "")
+                                if aid and aid not in seen_ids and (item.get("attributes") or {}).get("name"):
+                                    seen_ids.add(aid)
+                                    items_out.append(item)
+                except Exception:
+                    pass
+
+            for al in items_out:
+                self._hydrate_item_artists(al, artists_map)
+
+            if incomplete_albums:
+                for i in range(0, len(incomplete_albums), 100):
+                    chunk = incomplete_albums[i:i + 100]
+                    ids_str = ",".join(chunk)
+                    batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={ids_str}&include=artists&extend=editorialNotes&l={lang}"
+                    try:
+                        batch_resp = await client.get(batch_url, headers=self.headers)
+                        if batch_resp.status_code == 200:
+                            for item in (batch_resp.json().get("data") or []):
+                                if item.get("id") and item.get("attributes"):
+                                    items_out.append(item)
+                    except Exception:
+                        continue
+
+            missing_traits_map = {
+                str(al.get("id")): al
+                for al in items_out
+                if al.get("id") and not (al.get("attributes") or {}).get("audioTraits")
+            }
+            if missing_traits_map:
+                missing_ids = list(missing_traits_map.keys())
+                for i in range(0, len(missing_ids), 50):
+                    chunk = missing_ids[i:i + 50]
+                    ids_str = ",".join(chunk)
+                    batch_url = f"https://amp-api.music.apple.com/v1/catalog/{sf}/albums?ids={ids_str}&l={lang}"
+                    try:
+                        batch_resp = await client.get(batch_url, headers=self.headers)
+                        if batch_resp.status_code == 200:
+                            for item in (batch_resp.json().get("data") or []):
+                                aid = str(item.get("id") or "")
+                                if aid in missing_traits_map:
+                                    item_attr = item.get("attributes") or {}
+                                    target_attr = missing_traits_map[aid].setdefault("attributes", {})
+                                    if item_attr.get("audioTraits"):
+                                        target_attr["audioTraits"] = item_attr["audioTraits"]
+                                    if item_attr.get("contentRating") and not target_attr.get("contentRating"):
+                                        target_attr["contentRating"] = item_attr["contentRating"]
+                                    if item_attr.get("genreNames") and not target_attr.get("genreNames"):
+                                        target_attr["genreNames"] = item_attr["genreNames"]
+                    except Exception:
+                        continue
+
+            for al in items_out:
+                attr = al.setdefault("attributes", {})
+                if not attr.get("editorialNotes") and attr.get("plainEditorialNotes"):
+                    attr["editorialNotes"] = attr["plainEditorialNotes"]
+                artwork = attr.get("artwork")
+                if not artwork or not isinstance(artwork, dict) or not artwork.get("url"):
+                    ed_art = attr.get("editorialArtwork") or {}
+                    found_cover = False
+                    for _, v in ed_art.items():
+                        if isinstance(v, dict) and v.get("url"):
+                            attr["artwork"] = v
+                            found_cover = True
+                            break
+                    if not found_cover:
+                        attr["artwork"] = {"url": ""}
+                else:
+                    attr["artwork"] = artwork
+
+            items_out.sort(key=lambda x: str((x.get("attributes") or {}).get("releaseDate") or "1970"), reverse=True)
+
+            if items_out:
+                await self._write_file_cache(cache_key, items_out)
+
+            return items_out
+
+        except Exception as e:
+            print(f"[主页推荐] 获取真实数据失败: {e}")
+
         return []
 
     async def get_atmos_albums(self) -> list:
