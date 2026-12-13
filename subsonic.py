@@ -816,13 +816,18 @@ async def subsonic_login(request: Request):
     sig_b64 = base64.urlsafe_b64encode(sig).decode("utf-8").rstrip("=")
     jwt_token = f"{msg}.{sig_b64}"
     
+    salt = hashlib.md5(f"{username}:{time.time()}".encode("utf-8")).hexdigest()[:6]
+    subsonic_token = hashlib.md5((password + salt).encode("utf-8")).hexdigest()
+
     return {
-        "id": username,        
-        "username": username, 
-        "name": username, 
-        "email": f"{username}@apple.local", 
-        "isAdmin": True, 
-        "token": jwt_token
+        "id": username,
+        "username": username,
+        "name": username,
+        "email": f"{username}@apple.local",
+        "isAdmin": True,
+        "token": jwt_token,
+        "subsonicSalt": salt,
+        "subsonicToken": subsonic_token
     }
 
 @app.api_route("/rest/getUser", methods=["GET", "POST"])
@@ -874,14 +879,61 @@ async def get_artists_and_indexes(request: Request):
     else:
         return build_subsonic_response({"artists": {"ignoredArticles": "The", "index": index_nodes}})
 
+async def _extract_subsonic_params(request: Request) -> Dict[str, List[str]]:
+    merged: Dict[str, List[str]] = {}
+    for k, v in request.query_params.multi_items():
+        merged.setdefault(k, []).append(str(v))
+    if request.method == "POST":
+        try:
+            ct = (request.headers.get("content-type") or "").lower()
+            if "application/json" in ct:
+                body = await request.json()
+                if isinstance(body, dict):
+                    for k, v in body.items():
+                        if v is None:
+                            continue
+                        if isinstance(v, list):
+                            for item in v:
+                                if item is not None:
+                                    merged.setdefault(k, []).append(str(item))
+                        else:
+                            merged.setdefault(k, []).append(str(v))
+            elif "application/x-www-form-urlencoded" in ct or "multipart/form-data" in ct:
+                form = await request.form()
+                for k, v in form.multi_items():
+                    merged.setdefault(k, []).append(str(v))
+            else:
+                raw_body = (await request.body()).decode("utf-8", errors="ignore").strip()
+                if raw_body:
+                    if raw_body.startswith("{"):
+                        body = json.loads(raw_body)
+                        if isinstance(body, dict):
+                            for k, v in body.items():
+                                if v is None:
+                                    continue
+                                if isinstance(v, list):
+                                    for item in v:
+                                        if item is not None:
+                                            merged.setdefault(k, []).append(str(item))
+                                else:
+                                    merged.setdefault(k, []).append(str(v))
+                    else:
+                        for k, v in urllib.parse.parse_qsl(raw_body, keep_blank_values=False):
+                            merged.setdefault(k, []).append(str(v))
+        except Exception:
+            pass
+    return merged
+
 @app.api_route("/rest/getAlbumList2", methods=["GET", "POST"])
 @app.api_route("/rest/getAlbumList2.view", methods=["GET", "POST"])
 async def get_album_list2(request: Request):
+    params = await _extract_subsonic_params(request)
+    fmt = (params.get("f") or [""])[0] or None
     try:
-        size = int(request.query_params.get("size", 20))
-        offset = int(request.query_params.get("offset", 0))
-        list_type = request.query_params.get("type", "")
-        genre_param = request.query_params.get("genre", "")
+        size = int((params.get("size") or ["20"])[0])
+        offset = int((params.get("offset") or ["0"])[0])
+        list_type = (params.get("type") or [""])[0]
+        genre_param = (params.get("genre") or [""])[0]
         
         genre_video_album_node = None
         if list_type == "byGenre" and genre_param:
@@ -938,15 +990,17 @@ async def get_album_list2(request: Request):
             )
             formatted_artist_id = parsed_artists[0]["id"] if parsed_artists else "0"
                 
-            release_date = attr.get("releaseDate", "2024-01-01")
+            release_date = str(attr.get("releaseDate") or "2024-01-01")[:10]
             year_val = 2024
-            try: year_val = int(str(release_date)[:4])
-            except: pass
-            
-            album_name = attr.get("name", "Unknown")
-            track_count = attr.get("trackCount", 1)
-            is_single = attr.get("isSingle", False)
-            
+            try:
+                year_val = int(release_date[:4])
+            except Exception:
+                pass
+
+            album_name = str(attr.get("name") or "Unknown")
+            track_count = int(attr.get("trackCount") or 1)
+            is_single = bool(attr.get("isSingle", False))
+
             release_type = "album"
             if " - EP" in album_name or album_name.endswith(" EP"):
                 release_type = "ep"
@@ -955,7 +1009,7 @@ async def get_album_list2(request: Request):
                     release_type = "ep"
                 else:
                     release_type = "single"
-            
+
             subsonic_albums.append({
                 "id": al_id, "name": album_name, "artist": artist_name,
                 "artistId": formatted_artist_id,
@@ -973,9 +1027,9 @@ async def get_album_list2(request: Request):
                 "album": subsonic_albums,
                 "itemCount": total_len
             }
-        })
-    except Exception as e: 
-        return build_subsonic_response(error={"code": 0, "message": str(e)})
+        }, fmt=fmt)
+    except Exception as e:
+        return build_subsonic_response(error={"code": 0, "message": str(e)}, fmt=fmt)
     
 
 @app.api_route("/rest/getScanStatus", methods=["GET", "POST"])
@@ -1004,81 +1058,124 @@ GLOBAL_RATING_CACHE = db.load_all_ratings()
 @app.api_route("/rest/star", methods=["GET", "POST"])
 @app.api_route("/rest/star.view", methods=["GET", "POST"])
 async def star_item(request: Request):
-    u = get_current_user(request)
+    params = await _extract_subsonic_params(request)
+    fmt = (params.get("f") or [""])[0] or None
+    u = (params.get("u") or [""])[0] or get_current_user(request)
     if u not in GLOBAL_STARRED_CACHE:
         GLOBAL_STARRED_CACHE[u] = {}
-        
-    for v in request.query_params.getlist("id"):
-        if not v: continue
-        v_str = str(v)
+
+    for v in params.get("id", []):
+        if not v:
+            continue
+        v_str = str(v).strip()
+        base_id = v_str.split("_ctx_")[0] if "_ctx_" in v_str else v_str
         item_type = "song"
-        if is_video_id(v_str):
+        if is_video_id(base_id):
             item_type = "song"
-        elif "album" in v_str or v_str.startswith(("al-", "apple_pl_", "virtual_mv_room_")):
-            item_type = "album"
-        elif "artist" in v_str:
+        elif "artist" in base_id or base_id.startswith("virtual_artist_"):
             item_type = "artist"
+        elif "album" in base_id or base_id.startswith(("al-", "apple_pl_", "virtual_mv_room_", "similar-")):
+            item_type = "album"
         else:
-            real_id = re.sub(r'\D', '', v_str)
+            real_id = re.sub(r'\D', '', base_id)
             if real_id:
                 try:
                     s = await apple_api.get_song_detail(real_id)
                     if not s or "attributes" not in s:
                         item_type = "album"
-                except:
+                except Exception:
                     item_type = "album"
-        GLOBAL_STARRED_CACHE[u][v_str] = item_type
-        db.add_star(v_str, item_type, u)
-        
-    for v in request.query_params.getlist("albumId"):
-        if v:
-            GLOBAL_STARRED_CACHE[u][str(v)] = "album"
-            db.add_star(str(v), "album", u)
-    for v in request.query_params.getlist("artistId"):
-        if v:
-            GLOBAL_STARRED_CACHE[u][str(v)] = "artist"
-            db.add_star(str(v), "artist", u)
-    return build_subsonic_response()
+        GLOBAL_STARRED_CACHE[u][base_id] = item_type
+        db.add_star(base_id, item_type, u)
+
+    for v in params.get("albumId", []):
+        if not v:
+            continue
+        v_str = str(v).strip()
+        base_id = v_str.split("_ctx_")[0] if "_ctx_" in v_str else v_str
+        GLOBAL_STARRED_CACHE[u][base_id] = "album"
+        db.add_star(base_id, "album", u)
+
+    for v in params.get("artistId", []):
+        if not v:
+            continue
+        v_str = str(v).strip()
+        GLOBAL_STARRED_CACHE[u][v_str] = "artist"
+        db.add_star(v_str, "artist", u)
+
+    return build_subsonic_response(fmt=fmt)
 
 @app.api_route("/rest/unstar", methods=["GET", "POST"])
 @app.api_route("/rest/unstar.view", methods=["GET", "POST"])
 async def unstar_item(request: Request):
-    u = get_current_user(request)
+    params = await _extract_subsonic_params(request)
+    fmt = (params.get("f") or [""])[0] or None
+    u = (params.get("u") or [""])[0] or get_current_user(request)
     if u not in GLOBAL_STARRED_CACHE:
         GLOBAL_STARRED_CACHE[u] = {}
-        
+
     for key in ["id", "albumId", "artistId"]:
-        for v in request.query_params.getlist(key):
-            if not v: continue
-            target_id = str(v)
-            clean_target = target_id.split('_ctx_')[0] if '_ctx_' in target_id else target_id
-            
+        for v in params.get(key, []):
+            if not v:
+                continue
+            target_id = str(v).strip()
+            clean_target = target_id.split("_ctx_")[0] if "_ctx_" in target_id else target_id
+            num_target = re.sub(r'\D', '', clean_target) if clean_target.startswith("artist_") else ""
+
             keys_to_delete = []
-            for k in GLOBAL_STARRED_CACHE[u].keys():
-                clean_k = k.split('_ctx_')[0] if '_ctx_' in k else k
-                if k == target_id or clean_k == target_id or clean_k == clean_target:
+            for k in list(GLOBAL_STARRED_CACHE[u].keys()):
+                clean_k = k.split("_ctx_")[0] if "_ctx_" in k else k
+                if (
+                    k == target_id
+                    or clean_k == target_id
+                    or clean_k == clean_target
+                    or (num_target and clean_k == num_target)
+                    or (k.startswith("artist_") and re.sub(r'\D', '', k) == clean_target)
+                ):
                     keys_to_delete.append(k)
-                    
+
             for k in keys_to_delete:
-                if k in GLOBAL_STARRED_CACHE[u]:
-                    del GLOBAL_STARRED_CACHE[u][k]
+                GLOBAL_STARRED_CACHE[u].pop(k, None)
                 db.remove_star(k, u)
-    return build_subsonic_response()
+            if target_id not in keys_to_delete:
+                db.remove_star(target_id, u)
+            if clean_target != target_id and clean_target not in keys_to_delete:
+                db.remove_star(clean_target, u)
+
+    return build_subsonic_response(fmt=fmt)
 
 @app.api_route("/rest/setRating", methods=["GET", "POST"])
 @app.api_route("/rest/setRating.view", methods=["GET", "POST"])
 async def set_rating_item(request: Request):
-    u = get_current_user(request)
+    params = await _extract_subsonic_params(request)
+    fmt = (params.get("f") or [""])[0] or None
+    u = (params.get("u") or [""])[0] or get_current_user(request)
     if u not in GLOBAL_RATING_CACHE:
         GLOBAL_RATING_CACHE[u] = {}
-        
-    item_id = request.query_params.get("id")
-    rating = request.query_params.get("rating")
-    if item_id and rating:
-        rating_val = int(rating)
-        GLOBAL_RATING_CACHE[u][str(item_id)] = rating_val
-        db.set_rating(str(item_id), rating_val, u)
-    return build_subsonic_response()
+
+    item_id = (params.get("id") or [""])[0].strip()
+    rating_raw = (params.get("rating") or [None])[0]
+    if item_id and rating_raw is not None and str(rating_raw).strip() != "":
+        try:
+            rating_val = max(0, min(5, int(rating_raw)))
+        except Exception:
+            return build_subsonic_response(error={"code": 10, "message": "Invalid rating."}, fmt=fmt)
+        clean_id = item_id.split("_ctx_")[0] if "_ctx_" in item_id else item_id
+        if rating_val == 0:
+            keys_to_clear = []
+            for k in list(GLOBAL_RATING_CACHE[u].keys()):
+                clean_k = k.split("_ctx_")[0] if "_ctx_" in k else k
+                if k == item_id or clean_k == clean_id:
+                    keys_to_clear.append(k)
+            for k in keys_to_clear:
+                GLOBAL_RATING_CACHE[u].pop(k, None)
+                db.set_rating(k, 0, u)
+            db.set_rating(clean_id, 0, u)
+        else:
+            GLOBAL_RATING_CACHE[u][clean_id] = rating_val
+            db.set_rating(clean_id, rating_val, u)
+
+    return build_subsonic_response(fmt=fmt)
 
 SCROBBLE_DEDUPE_CACHE = {}
 USER_LAST_PLAYED_CACHE = {}
